@@ -189,6 +189,8 @@ export const ContinueHandoffInputSchema = z.object({
   handoffId: safeText(1, 128),
   intent: z.enum(["counter_evidence_or_followup", "authorize_publish"]),
   message: safeText(1, 8_000),
+  retryOfPublishTurnNumber: z.number().int().positive().optional()
+    .describe("For an existing PR, name the last publish turn only after checking the target tool result confirms request validation rejected it before any publication was accepted."),
   updatedLocalRepoPath: safeText(1, 1_024)
     .optional()
     .describe("Local repository or git worktree path created mid-handoff for local object borrowing and tree verification."),

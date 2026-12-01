@@ -256,6 +256,8 @@ The initial `publisherOwner` determines who can be asked to publish. When omitte
 
 PR reconciliation requires an authenticated GitHub CLI (`gh`) with read access to the repository. The bridge checks an open PR’s exact head. Without a PR URL it requires a unique same-repository match, so a PR from a fork needs its URL. Verify the destination branch separately when it matters. If a publish might have succeeded, an empty search is insufficient to repeat it safely. Preflight can optionally search for rival PRs when given both `repoId` and `issueQuery`. An empty advisory list can also mean `gh` was unavailable.
 
+To retry an existing-PR update, inspect the last publish turn's target tool result first. If OpenClaw rejected its request parameters before accepting publication, submit the correction in an evidence follow-up. When the same candidate is ready again, authorize it with `retryOfPublishTurnNumber` set to the rejected turn's `turnNumber`. The bridge checks that the settled turn recorded that validation error for the same ref, commit and tree and that GitHub still shows the expected pre-publish head.
+
 ## Test the loop locally
 
 `pnpm test` exercises the bridge against temporary Git repositories and simulated browser, Gateway and GitHub responses.
