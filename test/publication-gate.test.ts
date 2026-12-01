@@ -451,7 +451,7 @@ test("Omitting publisherOwner defaults to remote_gated (unless config overrides 
   assert.equal(localTurn.orchestratorDirective.action, "PUBLISH_LOCALLY");
 });
 
-async function prepareUpdate(t: TestContext, opts: { foreignHead?: boolean } = {}) {
+async function prepareUpdate(t: TestContext, opts: { foreignHead?: boolean; rejectedBlockers?: string[] } = {}) {
   const fixture = createTempGitFixture();
   const prHead = fixture.commitFile("README.md", "published before", "current pull request head");
   const candidate = fixture.commitFile("README.md", "refreshed tree", "refresh candidate");
@@ -468,11 +468,19 @@ async function prepareUpdate(t: TestContext, opts: { foreignHead?: boolean } = {
     disposition, candidateRef: ref, candidateCommitSha: candidate, prUrl,
     summaryDelta: disposition, blockers: [], claimedChecks: [],
   }) + "\n```";
+  const rejectedReply = "```handoff-result\n" + JSON.stringify({
+    disposition: "blocked", candidateRef: ref, candidateCommitSha: candidate,
+    summaryDelta: "Publication did not start", blockers: opts.rejectedBlockers, claimedChecks: [],
+  }) + "\n```";
   writeFileSync(statePath, JSON.stringify({
     openPrs: [{ number: 9, url: prUrl, headRefName: "feature", headRefOid: opts.foreignHead ? "d".repeat(40) : prHead }],
     commitTrees: { [publishCommit]: tree, ["d".repeat(40)]: "e".repeat(40) },
     queuedTurnReplies: [
       { replyText: reply("ready_for_publish_gate") },
+      ...(opts.rejectedBlockers ? [
+        { replyText: rejectedReply },
+        { replyText: reply("ready_for_publish_gate") },
+      ] : []),
       { replyText: reply("completed"), updatedPr: { number: 9, headRefOid: publishCommit } },
     ],
   }));
@@ -498,7 +506,7 @@ async function prepareUpdate(t: TestContext, opts: { foreignHead?: boolean } = {
     requestedCapabilities: { allowCodeEdit: false, allowBranchPush: false, allowManagedPublishStage: false },
     acceptanceCriteria: ["The pull request ends with exactly the verified tree"],
   });
-  return { service, envelope, prUrl, publishCommit, statePath };
+  return { service, envelope, prUrl, publishCommit, statePath, fixture, tree, prHead };
 }
 
 test("Updating an existing pull request is authorized while its head is unchanged and settles by tree", async (t) => {
@@ -514,6 +522,76 @@ test("Updating an existing pull request is authorized while its head is unchange
   assert.equal(published.orchestratorDirective.action, "COMPLETE");
   assert.match((published.observed.verificationNotes ?? []).join("\n"), /verified tree/);
   assert.notEqual(publishCommit, published.observed.observedHeadSha);
+});
+
+const bodyValidationError = "invalid sessions.github.publish params: at /body: must not have more than 8192 characters";
+
+test("Retries a rejected update of the same candidate after correcting the publish input", async (t) => {
+  const { service, envelope, prUrl, tree, statePath, fixture, prHead } = await prepareUpdate(t, {
+    rejectedBlockers: [
+      bodyValidationError,
+      "The preserved existing PR description is 9975 characters; publication was not accepted.",
+    ],
+  });
+  const ready = await service.startHandoff({ targetId: "robo", envelope: envelope() });
+  const authorize = { handoffId: ready.handoffId, intent: "authorize_publish" as const, message: "Update it." };
+  const rejected = await service.continueHandoff(authorize);
+  assert.equal(rejected.lifecycleStatus, "settled");
+  assert.equal(rejected.reported?.disposition, "blocked");
+  assert.equal(rejected.observed.reconciledPrState, "none");
+  const corrected = await service.continueHandoff({
+    handoffId: ready.handoffId, intent: "counter_evidence_or_followup",
+    message: "Omit the optional body and preserve the existing pull request description.",
+  });
+  assert.equal(corrected.orchestratorDirective.action, "AUTHORIZE_REMOTE_PUBLISH");
+  await assert.rejects(service.continueHandoff(authorize), { code: "PUBLISH_GATE_BLOCKED" });
+
+  const retry = { retryOfPublishTurnNumber: rejected.turnNumber };
+  await assert.rejects(
+    service.continueHandoff({ ...authorize, retryOfPublishTurnNumber: ready.turnNumber }),
+    { code: "PUBLISH_GATE_BLOCKED" },
+  );
+
+  const state = JSON.parse(readFileSync(statePath, "utf8"));
+  state.openPrs[0].headRefOid = "d".repeat(40);
+  writeFileSync(statePath, JSON.stringify(state));
+  await assert.rejects(service.continueHandoff({ ...authorize, ...retry }), { code: "RECONCILIATION_UNCERTAIN" });
+  state.openPrs[0].headRefOid = prHead;
+  writeFileSync(statePath, JSON.stringify(state));
+
+  const candidate = fixture.revParse("HEAD");
+  fixture.git(["commit", "--allow-empty", "-m", "different commit, same tree"]);
+  fixture.git(["push", "origin", "HEAD:refs/heads/main"]);
+  await assert.rejects(service.continueHandoff({ ...authorize, ...retry }), { code: "CONTRACT_VIOLATION" });
+  fixture.git(["push", "--force", "origin", `${candidate}:refs/heads/main`]);
+  assert.equal(JSON.parse(readFileSync(statePath, "utf8")).rpcCounts["chat.send"], 2);
+
+  const published = await service.continueHandoff({
+    ...authorize, ...retry, message: "Update it without sending the optional body.",
+  });
+  assert.equal(published.observed.reconciledPrState, "open_verified");
+  assert.equal(published.observed.reconciledPrUrl, prUrl);
+  assert.equal(published.observed.observedTreeSha, tree);
+  assert.equal(published.orchestratorDirective.action, "COMPLETE");
+  await assert.rejects(service.continueHandoff({ ...authorize, ...retry }), { code: "PUBLISH_GATE_BLOCKED" });
+  assert.equal(JSON.parse(readFileSync(statePath, "utf8")).rpcCounts["chat.send"], 3);
+});
+
+test("An unchanged PR head cannot authorize a retry after an ambiguous publish failure", async (t) => {
+  const { service, envelope, statePath } = await prepareUpdate(t, {
+    rejectedBlockers: ["Timed out waiting for the publication request."],
+  });
+  const ready = await service.startHandoff({ targetId: "robo", envelope: envelope() });
+  const authorize = { handoffId: ready.handoffId, intent: "authorize_publish" as const, message: "Update it." };
+  const blocked = await service.continueHandoff(authorize);
+  await service.continueHandoff({
+    handoffId: ready.handoffId, intent: "counter_evidence_or_followup", message: "Check the candidate again.",
+  });
+  await assert.rejects(
+    service.continueHandoff({ ...authorize, retryOfPublishTurnNumber: blocked.turnNumber }),
+    { code: "PUBLISH_GATE_BLOCKED" },
+  );
+  assert.equal(JSON.parse(readFileSync(statePath, "utf8")).rpcCounts["chat.send"], 2);
 });
 
 test("Updating a pull request whose head moved to another tree stops before authorization", async (t) => {

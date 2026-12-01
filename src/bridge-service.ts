@@ -1472,6 +1472,7 @@ export class BridgeService {
     handoffId: string;
     intent: "counter_evidence_or_followup" | "authorize_publish";
     message: string;
+    retryOfPublishTurnNumber?: number;
     updatedLocalRepoPath?: string;
     updatedSourceCommitSha?: string;
     updatedSourceRemoteRef?: string;
@@ -1524,7 +1525,11 @@ export class BridgeService {
         throw new BridgeError("AUTONOMOUS_BUDGET_EXHAUSTED", "Autonomous turn budget exhausted. Report progress and remaining blockers instead of dispatching another turn.");
       }
       let promptText: string;
-      let authorizedHead: { ref: string; sha: string } | undefined;
+      let authorizedHead: { ref: string; sha: string; treeSha: string } | undefined;
+
+      if (params.retryOfPublishTurnNumber !== undefined && params.intent !== "authorize_publish") {
+        throw new BridgeError("INVALID_INPUT", "retryOfPublishTurnNumber requires authorize_publish.");
+      }
 
       if (params.intent === "authorize_publish") {
         if (session.publisherOwner !== "remote_gated") {
@@ -1563,7 +1568,6 @@ export class BridgeService {
             `Cannot confirm that ${update.url} is still at ${update.expectedHeadSha}: ${observed.verificationNotes?.at(-1) ?? "unknown state"} Inspect it before authorizing again.`,
           );
         }
-        // For an update, a head still at its expected commit proves an earlier attempt never landed.
         if (observed.reconciledPrState === "uncertain_in_flight" || (before.attempted && !update)) {
           throw new BridgeError(
             "RECONCILIATION_UNCERTAIN",
@@ -1591,7 +1595,7 @@ export class BridgeService {
           operatorNote: params.message,
           ...(update ? { updatePullRequest: update } : {}),
         });
-        authorizedHead = { ref: candidateRef, sha: session.verifiedPublishHeadSha };
+        authorizedHead = { ref: candidateRef, sha: session.verifiedPublishHeadSha, treeSha: observed.observedTreeSha };
       } else {
         if (params.updatedLocalRepoPath) {
           await this.gitVerifier.assertLocalRepository(params.updatedLocalRepoPath);
@@ -1640,6 +1644,7 @@ export class BridgeService {
         updatedExpectedTreeSha: params.updatedExpectedTreeSha?.toLowerCase(),
         markPublishInFlight: !!authorizedHead,
         authorizedHead,
+        retryOfPublishTurnNumber: params.retryOfPublishTurnNumber,
         evidenceRefs: params.evidenceRefs,
         now,
       });

@@ -284,7 +284,8 @@ export class BridgeStore {
     updatedExpectedTreeSha?: string;
     evidenceRefs?: HandoffEnvelopeV2["priorEvidence"];
     markPublishInFlight?: boolean;
-    authorizedHead?: { ref: string; sha: string };
+    authorizedHead?: { ref: string; sha: string; treeSha: string };
+    retryOfPublishTurnNumber?: number;
     now: string;
   }): void {
     this.withTransaction(() => {
@@ -297,10 +298,33 @@ export class BridgeStore {
       this.assertBrowserChatIdle(session.remoteSessionKey, params.handoffId);
       if (params.authorizedHead) {
         const ledger = this.getPublicationLedger(params.handoffId);
-        if (ledger.attempted || ledger.prState !== "none" || ledger.headRef !== params.authorizedHead.ref ||
+        if (ledger.prState !== "none" || ledger.headRef !== params.authorizedHead.ref ||
+            ledger.headSha !== params.authorizedHead.sha || ledger.treeSha !== params.authorizedHead.treeSha ||
             session.verifiedPublishHeadSha !== params.authorizedHead.sha ||
             latest.directive?.action !== "AUTHORIZE_REMOTE_PUBLISH") {
           throw new BridgeError("PUBLISH_GATE_BLOCKED", "The verified publication changed during preparation. Reconcile the current turn.");
+        }
+        if (ledger.attempted || params.retryOfPublishTurnNumber !== undefined) {
+          const prior = this.db.prepare(
+            `SELECT * FROM handoff_turns WHERE handoff_id = ? AND kind = 'authorize_publish'
+             ORDER BY turn_number DESC LIMIT 1`,
+          ).get(params.handoffId) as RawRow | undefined;
+          const previous = prior && this.mapTurn(prior);
+          const reported = previous?.reported;
+          // A stale PR head alone cannot rule out queued work. The caller must confirm the
+          // pre-admission tool error and identify the same rejected turn recorded by the bridge.
+          if (!session.envelope.gitContext.updatePullRequest || previous?.dispatchState !== "settled" ||
+              previous.observed?.reconciledPrState !== "none" ||
+              previous.observed.observedHeadSha !== ledger.headSha ||
+              previous.observed.observedTreeSha !== ledger.treeSha || reported?.disposition !== "blocked" ||
+              reported.prUrl || reported.candidateRef !== ledger.headRef ||
+              reported.candidateCommitSha?.toLowerCase() !== ledger.headSha ||
+              !reported.blockers.some((blocker) => /^invalid sessions\.github\.publish params: \S/u.test(blocker))) {
+            throw new BridgeError("PUBLISH_GATE_BLOCKED", "No settled request-validation rejection for this candidate was recorded on the last publish turn.");
+          }
+          if (params.retryOfPublishTurnNumber !== previous.turnNumber) {
+            throw new BridgeError("PUBLISH_GATE_BLOCKED", `Confirm the pre-admission rejection in the target tool result, then set retryOfPublishTurnNumber to ${previous.turnNumber}.`);
+          }
         }
       }
       const evidence = new Map(session.envelope.priorEvidence.map((item) => [item.sourceRef, item]));
@@ -650,6 +674,7 @@ export class BridgeStore {
     prUrl?: string;
     headRef?: string;
     headSha?: string;
+    treeSha?: string;
     attempted?: boolean;
     updatedAt?: string;
   } {
@@ -666,6 +691,7 @@ export class BridgeStore {
       prUrl: typeof row.pr_url === "string" ? row.pr_url : undefined,
       headRef: typeof row.head_ref === "string" ? row.head_ref : undefined,
       headSha: typeof row.head_sha === "string" ? row.head_sha : undefined,
+      treeSha: typeof row.tree_sha === "string" ? row.tree_sha : undefined,
       updatedAt: typeof row.updated_at === "string" ? row.updated_at : undefined,
     };
   }
