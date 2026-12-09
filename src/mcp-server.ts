@@ -5,8 +5,12 @@ import {
   AbortHandoffInputSchema,
   AttachHandoffInputSchema,
   ContinueHandoffInputSchema,
+  InspectHandoffInputSchema,
+  ListSessionsInputSchema,
   PreflightInputSchema,
+  ReadSessionInputSchema,
   ReconcileHandoffInputSchema,
+  StartExistingHandoffInputSchema,
   StartHandoffInputSchema,
   VerifyGitInputSchema,
 } from "./schema.js";
@@ -138,11 +142,96 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
   );
 
   server.registerTool(
+    "bridge_sessions_list",
+    {
+      title: "List Allowlisted Existing Claude Desktop Code Sessions",
+      description:
+        "Lists allowlisted open Claude Desktop Code chats with exact desktopSessionId, cliSessionId, title, workspace cwd, parent/root ancestry, live status, permission mode, title uniqueness, and readiness without exposing unrelated chats.",
+      annotations: { readOnlyHint: true },
+      inputSchema: ListSessionsInputSchema.shape,
+    },
+    async (args) => {
+      try {
+        return formatToolSuccess(await service.listSessions(args));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "bridge_session_read",
+    {
+      title: "Read Allowlisted Existing Claude Desktop Code Session",
+      description:
+        "Reads one allowlisted Claude Desktop Code chat by sessionId, cliSessionId, or unique title. Refuses ambiguous duplicate titles with candidate details so the operator can disambiguate before sending.",
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        targetId: z.string().min(1).max(64),
+        sessionId: z.string().min(1).max(200).optional(),
+        cliSessionId: z.string().uuid().optional(),
+        title: z.string().min(1).max(200).optional(),
+      },
+    },
+    async (args) => {
+      try {
+        const parsed = ReadSessionInputSchema.parse(args);
+        return formatToolSuccess(await service.readSession(parsed));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "bridge_handoff_start_existing",
+    {
+      title: "Start Design Handoff to Existing Claude Desktop Code Session",
+      description:
+        "Verifies an allowlisted open Claude Desktop Code chat by title/ID and expected workspace immediately before sending a brief and local file paths at most once. Tracks sender acceptance, receiver turn visibility, per-file Read/HTML evidence, concrete design start, turn closure, and delivery/permission diagnostics. Never uses UI focus/keyboard/mouse/clipboard automation or broadens global permissions.",
+      inputSchema: {
+        targetId: z.string().min(1).max(64),
+        existingSession: StartExistingHandoffInputSchema._def.schema.shape.existingSession,
+        designTask: StartExistingHandoffInputSchema._def.schema.shape.designTask,
+        envelope: StartExistingHandoffInputSchema._def.schema.shape.envelope,
+        files: StartExistingHandoffInputSchema._def.schema.shape.files,
+        workspaceRoot: StartExistingHandoffInputSchema._def.schema.shape.workspaceRoot,
+        waitBudgetMs: StartExistingHandoffInputSchema._def.schema.shape.waitBudgetMs,
+      },
+    },
+    async (args) => {
+      try {
+        return formatToolSuccess(await service.startExistingHandoff(args));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "bridge_handoff_inspect",
+    {
+      title: "Read Stored Handoff State",
+      description:
+        "Reads the latest stored handoff turn, observed milestones, and diagnostics from local SQLite without polling or sending.",
+      annotations: { readOnlyHint: true },
+      inputSchema: InspectHandoffInputSchema.shape,
+    },
+    async (args) => {
+      try {
+        return formatToolSuccess(service.inspectHandoff(args));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
     "bridge_handoff_attach",
     {
       title: "Attach & Reconcile Handoff",
       description:
-        "Reconnects to an existing `handoffId` after waitBudgetMs expiry, network interruption, or process restart without spawning a duplicate run or duplicate PR.",
+        "Reconnects to an existing `handoffId` (including existing Claude Desktop design handoffs) after waitBudgetMs expiry, network interruption, or process restart without spawning a duplicate run, resending a message, or creating a duplicate PR.",
       inputSchema: AttachHandoffInputSchema.shape,
     },
     async (args) => {

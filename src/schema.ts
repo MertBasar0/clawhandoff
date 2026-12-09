@@ -169,6 +169,78 @@ export const PreflightInputSchema = z.object({
   issueQuery: z.string().min(1).max(200).optional(),
 });
 
+export const ListSessionsInputSchema = z.object({
+  targetId: safeText(1, 64),
+  title: safeText(1, 200).optional(),
+});
+
+export const ReadSessionInputSchema = z
+  .object({
+    targetId: safeText(1, 64),
+    sessionId: safeText(1, 200).optional(),
+    cliSessionId: z.string().uuid().optional(),
+    title: safeText(1, 200).optional(),
+  })
+  .refine((v) => Boolean(v.sessionId || v.cliSessionId || v.title), {
+    message: "Specify sessionId, cliSessionId, or title.",
+  });
+
+export const ExistingSessionSelectorSchema = z
+  .object({
+    sessionId: safeText(1, 200).optional(),
+    cliSessionId: z.string().uuid().optional(),
+    title: safeText(1, 200).optional(),
+    expectedCwd: safeText(1, 1_024).optional(),
+    expectedParentSessionId: safeText(1, 200).nullable().optional(),
+    expectedRootSessionId: safeText(1, 200).optional(),
+    expectedRevision: safeText(1, 256).optional(),
+  })
+  .strict()
+  .refine((v) => Boolean(v.sessionId || v.cliSessionId || v.title), {
+    message: "Select an existing Claude Desktop chat by title, sessionId, or cliSessionId.",
+  });
+
+export const DesignFileInputSchema = z.union([
+  safeText(1, 1_024),
+  z
+    .object({
+      path: safeText(1, 1_024),
+      kind: z.enum(["brief", "html", "image", "file"]).optional(),
+      label: safeText(1, 200).optional(),
+    })
+    .strict(),
+]);
+
+export const ClaudeDesignTaskInputSchema = z
+  .object({
+    requestId: safeText(1, 128),
+    title: safeText(3, 160).optional(),
+    brief: safeText(1, 16_000),
+    files: z.array(DesignFileInputSchema).max(64).default([]),
+    workspaceRoot: safeText(1, 1_024).optional(),
+    acceptanceCriteria: z.array(safeText(1, 1_000)).max(30).optional(),
+  })
+  .strict();
+
+export const StartExistingHandoffInputSchema = z
+  .object({
+    targetId: safeText(1, 64),
+    existingSession: ExistingSessionSelectorSchema,
+    designTask: ClaudeDesignTaskInputSchema.optional(),
+    envelope: HandoffEnvelopeV2Schema.optional(),
+    files: z.array(DesignFileInputSchema).max(64).optional(),
+    workspaceRoot: safeText(1, 1_024).optional(),
+    waitBudgetMs: WaitBudgetMsSchema.optional(),
+  })
+  .strict()
+  .refine((v) => Boolean(v.designTask) !== Boolean(v.envelope), {
+    message: "Provide either designTask or envelope (not both).",
+  });
+
+export const InspectHandoffInputSchema = z.object({
+  handoffId: safeText(1, 128),
+});
+
 export const StartHandoffInputSchema = z.object({
   targetId: z.string().min(1).max(64),
   envelope: HandoffEnvelopeV2Schema,

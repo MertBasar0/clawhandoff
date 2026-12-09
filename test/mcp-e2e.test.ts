@@ -85,9 +85,13 @@ test("MCP Stdio E2E: exposes all 7 tools and autonomous-handoff prompt cleanly o
         "bridge_handoff_abort",
         "bridge_handoff_attach",
         "bridge_handoff_continue",
+        "bridge_handoff_inspect",
         "bridge_handoff_reconcile",
         "bridge_handoff_start",
+        "bridge_handoff_start_existing",
         "bridge_preflight",
+        "bridge_session_read",
+        "bridge_sessions_list",
         "bridge_verify_git",
       ]);
 

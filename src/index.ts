@@ -16,4 +16,34 @@ export {
 } from "./prompt-compiler.js";
 export { validateAndNormalizeEnvelope } from "./schema.js";
 export { BridgeStore } from "./store.js";
+export * from "./claude-design-types.js";
+export {
+  buildClaudeDesignEnvelope,
+  claudeExistingPeer,
+  claudeListedAddress,
+  claudeSenderPermissions,
+  compileClaudeDesignPrompt,
+  fenceClaudePregrant,
+  listClaudeDesktopSessions,
+  observeClaudeDesignTask,
+  readClaudeDesktopSession,
+  sendClaudeDesignTask,
+} from "./claude-design-session.js";
+export {
+  analyzeClaudeDesignTurn,
+  readClaudeExistingTurn,
+} from "./claude-design-transcript.js";
+export {
+  inferDesignFileKind,
+  normalizeDesignFiles,
+  normalizeDesignPath,
+  sameCanonicalPath,
+} from "./claude-design-paths.js";
+export {
+  checkClaudeSendInput,
+  ClaudeSenderCheckError,
+  ClaudeSenderOutput,
+  senderStopSchema,
+  writeFirstSenderStop,
+} from "./claude-sender-stop.js";
 export * from "./types.js";

@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BridgeError } from "./types.js";
+import type { ExistingSessionBinding } from "./claude-design-types.js";
 import type {
   DispatchState,
   HandoffEnvelopeV2,
@@ -98,6 +99,9 @@ export class BridgeStore {
     this.db.exec(SCHEMA_SQL);
     // Added after the first release. Older databases gain it in place; older bridges ignore it.
     this.ensureColumn("handoff_turns", "browser_resend_claimed", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("handoff_sessions", "target_fingerprint", "TEXT");
+    this.ensureColumn("handoff_sessions", "request_fingerprint", "TEXT");
+    this.ensureColumn("handoff_sessions", "existing_session_json", "TEXT");
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -171,15 +175,20 @@ export class BridgeStore {
     return row ? this.mapSession(row) : undefined;
   }
 
-  // An existing browser chat has one composer shared by all handoffs targeting its URL.
+  // An existing browser or desktop chat has one shared conversation serialized across handoffs.
   private assertBrowserChatIdle(key: string | undefined, ownHandoffId: string): void {
-    if (!key?.startsWith("browser:")) return;
+    if (!key?.startsWith("browser:") && !key?.startsWith("desktop:")) return;
     const active = this.db.prepare(
       `SELECT handoff_id FROM handoff_sessions WHERE remote_session_key = ? AND handoff_id != ?
        AND lifecycle_status IN ('running', 'uncertain') LIMIT 1`,
     ).get(key, ownHandoffId);
-    if (active) throw new BridgeError("BUSY_ACTIVE_TURN",
-      `Browser chat already has an unfinished turn. Attach to handoff "${active.handoff_id}" first.`);
+    if (active) {
+      const label = key.startsWith("desktop:") ? "Desktop chat" : "Browser chat";
+      throw new BridgeError(
+        "BUSY_ACTIVE_TURN",
+        `${label} already has an unfinished turn. Attach to handoff "${active.handoff_id}" first.`,
+      );
+    }
   }
 
   createInitialIntent(params: {
@@ -202,9 +211,10 @@ export class BridgeStore {
             repo_id, local_repo_path, remote_url_or_path, pinned_base_commit_sha,
             pinned_source_commit_sha, source_remote_ref, expected_tree_sha, locked_paths_json,
             envelope_json, remote_session_key, remote_session_id, remote_session_url,
+            target_fingerprint, request_fingerprint, existing_session_json,
             worktree_name, lifecycle_status, max_autonomous_turns, same_blocker_streak,
             last_blocker_fingerprint, verified_publish_head_sha, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           s.handoffId,
@@ -226,6 +236,9 @@ export class BridgeStore {
           s.remoteSessionKey ?? null,
           s.remoteSessionId ?? null,
           s.remoteSessionUrl ?? null,
+          s.targetFingerprint ?? null,
+          s.requestFingerprint ?? null,
+          s.existingSession ? JSON.stringify(s.existingSession) : null,
           s.worktreeName ?? null,
           s.lifecycleStatus,
           s.maxAutonomousTurns,
@@ -486,6 +499,8 @@ export class BridgeStore {
     handoffId: string;
     turnId: string;
     errorText: string;
+    observed?: ObservedResult;
+    directive?: OrchestratorDirective;
     now: string;
   }): void {
     this.withTransaction(() => {
@@ -503,10 +518,53 @@ export class BridgeStore {
       this.db
         .prepare(
           `UPDATE handoff_turns
-           SET dispatch_state = 'uncertain', error_text = ?, updated_at = ?
+           SET dispatch_state = 'uncertain',
+               error_text = ?,
+               observed_json = COALESCE(?, observed_json),
+               directive_json = COALESCE(?, directive_json),
+               updated_at = ?
            WHERE turn_id = ?`,
         )
-        .run(params.errorText, params.now, params.turnId);
+        .run(
+          params.errorText,
+          params.observed ? JSON.stringify(params.observed) : null,
+          params.directive ? JSON.stringify(params.directive) : null,
+          params.now,
+          params.turnId,
+        );
+    });
+  }
+
+  updateTurnObservation(params: {
+    handoffId: string;
+    turnId: string;
+    observed: ObservedResult;
+    directive?: OrchestratorDirective;
+    errorText?: string;
+    now: string;
+  }): void {
+    this.withTransaction(() => {
+      const current = this.getLatestTurn(params.handoffId);
+      if (current?.turnId !== params.turnId) return;
+      this.db
+        .prepare(
+          `UPDATE handoff_turns
+           SET observed_json = ?,
+               directive_json = COALESCE(?, directive_json),
+               error_text = COALESCE(?, error_text),
+               updated_at = ?
+           WHERE turn_id = ?`,
+        )
+        .run(
+          JSON.stringify(params.observed),
+          params.directive ? JSON.stringify(params.directive) : null,
+          params.errorText ?? null,
+          params.now,
+          params.turnId,
+        );
+      this.db
+        .prepare("UPDATE handoff_sessions SET updated_at = ? WHERE handoff_id = ?")
+        .run(params.now, params.handoffId);
     });
   }
 
@@ -524,11 +582,17 @@ export class BridgeStore {
     verifiedPublishHeadSha?: string;
     headRef?: string;
     errorText?: string;
+    allowPrepared?: boolean;
     now: string;
   }): void {
     this.withTransaction(() => {
       const current = this.getLatestTurn(params.handoffId);
-      if (current?.turnId !== params.turnId || (current.dispatchState !== "dispatched" && current.dispatchState !== "uncertain")) return;
+      const canSettle =
+        current?.turnId === params.turnId &&
+        (current.dispatchState === "dispatched" ||
+          current.dispatchState === "uncertain" ||
+          (params.allowPrepared === true && current.dispatchState === "prepared"));
+      if (!canSettle) return;
       this.db
         .prepare(
           `UPDATE handoff_sessions
@@ -726,6 +790,14 @@ export class BridgeStore {
         typeof row.remote_session_id === "string" ? row.remote_session_id : undefined,
       remoteSessionUrl:
         typeof row.remote_session_url === "string" ? row.remote_session_url : undefined,
+      targetFingerprint:
+        typeof row.target_fingerprint === "string" ? row.target_fingerprint : undefined,
+      requestFingerprint:
+        typeof row.request_fingerprint === "string" ? row.request_fingerprint : undefined,
+      existingSession:
+        typeof row.existing_session_json === "string"
+          ? (JSON.parse(row.existing_session_json) as ExistingSessionBinding)
+          : undefined,
       worktreeName: typeof row.worktree_name === "string" ? row.worktree_name : undefined,
       lifecycleStatus: row.lifecycle_status as LifecycleStatus,
       maxAutonomousTurns: Number(row.max_autonomous_turns),
