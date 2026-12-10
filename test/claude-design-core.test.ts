@@ -259,7 +259,8 @@ test("claudeExistingPeer and claudeListedAddress enforce unique live interactive
 
 test("checkClaudeSendInput accepts exact full Unicode payload and deterministic 50-char preview, rejecting tampering", () => {
   const body = "ğüŞ 😉 e\u0301 ".repeat(19);
-  const preview = Array.from(body).slice(0, 49).join("") + "…";
+  const preview49 = Array.from(body).slice(0, 49).join("") + "…";
+  const preview50 = Array.from(body).slice(0, 50).join("") + "…";
   const summary = "Clawhandoff req-1";
   const address = "A [a1b2c3]";
   const base = {
@@ -273,9 +274,10 @@ test("checkClaudeSendInput accepts exact full Unicode payload and deterministic 
     notify_when_idle: true,
   };
   checkClaudeSendInput(base, body, summary, address);
-  checkClaudeSendInput({ ...base, content: preview }, body, summary, address);
-  assert.throws(() => checkClaudeSendInput({ ...base, content: preview.slice(0, -1) }, body, summary, address), /legacy_content_mismatch/);
-  assert.throws(() => checkClaudeSendInput({ ...base, message: preview }, body, summary, address), /message_mismatch/);
+  checkClaudeSendInput({ ...base, content: preview49 }, body, summary, address);
+  checkClaudeSendInput({ ...base, content: preview50 }, body, summary, address);
+  assert.throws(() => checkClaudeSendInput({ ...base, content: preview49.slice(0, -1) }, body, summary, address), /legacy_content_mismatch/);
+  assert.throws(() => checkClaudeSendInput({ ...base, message: preview50 }, body, summary, address), /message_mismatch/);
   assert.throws(() => checkClaudeSendInput({ ...base, recipient: "B [b1b2b3]" }, body, summary, address), /wrong_recipient/);
   assert.throws(() => checkClaudeSendInput({ ...base, summary: "wrong" }, body, summary, address), /summary_mismatch/);
   assert.throws(() => checkClaudeSendInput({ ...base, extra: true }, body, summary, address), /invalid_send_fields/);

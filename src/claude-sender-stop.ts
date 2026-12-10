@@ -127,7 +127,9 @@ export function checkClaudeSendInput(
   }
   if (input.content !== body) {
     const characters = Array.from(body);
-    if (characters.length <= 50 || input.content !== characters.slice(0, 49).join("") + "…") {
+    const preview49 = characters.slice(0, 49).join("") + "…";
+    const preview50 = characters.slice(0, 50).join("") + "…";
+    if (characters.length <= 50 || (input.content !== preview49 && input.content !== preview50)) {
       throw new ClaudeSenderCheckError("legacy_content_mismatch");
     }
   }
