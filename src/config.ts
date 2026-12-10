@@ -131,7 +131,10 @@ const A2ATargetSchema = z
     transport: z.literal("a2a"),
     targetId: z.string().min(1),
     url: z.string().url(),
-    agentCardPath: z.string().min(1).optional(),
+    agentCardPath: z
+      .string()
+      .regex(/^\/?(?!\/)(?!.*:\/\/)[^?#\\\s]+$/, "Use a clean relative Agent Card path without scheme, query, or fragment.")
+      .optional(),
     protocolVersion: z.enum(["auto", "1.0", "0.3"]).optional(),
     authTokenEnvVar: z.string().min(1).optional(),
     authHeaderName: z.string().min(1).optional(),
