@@ -172,7 +172,6 @@ These are arguments for MCP tools in your local assistant. Use `robo` in place o
 {
   "targetId": "robo-web",
   "waitBudgetMs": 5000,
-  "maxAutonomousTurns": 3,
   "envelope": {
     "schemaVersion": "0.2",
     "requestId": "browser-receipt-review-01",
@@ -202,7 +201,7 @@ These are arguments for MCP tools in your local assistant. Use `robo` in place o
 | `POLL_ATTACH` | Observe the existing turn with `bridge_handoff_attach`. |
 | `CONTINUE_AUTONOMOUSLY` | Read `reported.blockers`, inspect the pinned source or run the authorized local check, then call `bridge_handoff_continue` with the evidence. |
 | `COMPLETE` | Check the acceptance criteria against the evidence and report the outcome. Read the remote agent’s claims in `reported` and the bridge’s Git and PR observations in `observed`. |
-| `ESCALATE_TO_HUMAN` | Explain the specific permission, unresolved submission, repeated blocker or exhausted turn budget. |
+| `ESCALATE_TO_HUMAN` | Explain the specific permission issue, unresolved submission or repeated blocker. |
 | `PUBLISH_LOCALLY` / `AUTHORIZE_REMOTE_PUBLISH` | Follow the selected [publication contract](#git-verification-and-publication) within the authority already granted. |
 
 For example, if Robo asks whether the regression test passes, the local assistant can run it at the pinned revision and send its receipt with `bridge_handoff_continue`. Replace the placeholders below with the returned ID and the actual test receipt.
@@ -218,7 +217,7 @@ For example, if Robo asks whether the regression test passes, the local assistan
 }
 ```
 
-Use a stable `sourceRef` for each distinct artifact. The assistant verifies its contents and summarizes the relevant result for Robo. Reusing the same reference does not count as new evidence. The turn budget includes the first turn and all follow-ups. The loop pauses when the local assistant stops calling tools.
+Use a stable `sourceRef` for each distinct artifact. The assistant verifies its contents and summarizes the relevant result for Robo. Reusing the same reference does not count as new evidence. The first instruction is turn 1. Each follow-up uses the next turn number in the same handoff, with no turn limit. The loop pauses when the local assistant stops calling tools. Existing numeric turn limits in older requests, configurations, and saved handoffs are ignored. The compatibility field `remainingTurnBudget` returns `null`.
 
 ## Recover an interrupted handoff
 

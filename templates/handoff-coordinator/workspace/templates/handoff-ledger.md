@@ -3,7 +3,7 @@
 - **Target:** `<targetId>` (`<transport>`)
 - **Mode / Publisher:** `<mode>` / `<publisherOwner>`
 - **Lifecycle / Directive:** `<lifecycleStatus>` -> `<orchestratorDirective.action>`
-- **Turn:** `<turnNumber>` / `<maxAutonomousTurns>`
+- **Turn:** `<turnNumber>`
 
 ## Goal & acceptance criteria
 

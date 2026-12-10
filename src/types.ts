@@ -11,6 +11,7 @@ export type BridgeErrorCode =
   | "PUBLISH_GATE_BLOCKED"
   | "GIT_VERIFICATION_FAILED"
   | "RECONCILIATION_UNCERTAIN"
+  /** @deprecated Older bridges could emit this error when continuing a handoff. */
   | "AUTONOMOUS_BUDGET_EXHAUSTED";
 
 export class BridgeError extends Error {
@@ -149,9 +150,11 @@ export interface BridgeConfig {
   dataDir: string;
   targets: Record<string, BridgeTargetConfig>;
   ghCliPath?: string;
+  git?: { commandTimeoutMs?: number; fetchTimeoutMs?: number };
   defaultPublisherOwner?: PublisherOwner;
   defaultWaitBudgetMs?: number;
-  defaultMaxAutonomousTurns?: number;
+  /** @deprecated Accepted for compatibility; handoffs have no turn limit. */
+  defaultMaxAutonomousTurns?: number | null;
 }
 
 export interface HandoffEnvelopeV2 {
@@ -214,7 +217,11 @@ export interface ReportedResult {
 }
 
 export interface ObservedResult {
+  /** Observation could not be performed; the attempt is not evidence about the candidate. */
+  verificationError?: string;
   reachableRefVerified: boolean;
+  /** The candidate is bound to the reported SHA in this handoff's working tree. */
+  candidateSource?: "local_worktree";
   observedHeadSha?: string;
   observedTreeSha?: string;
   baseIsAncestor?: boolean;
@@ -222,7 +229,8 @@ export interface ObservedResult {
   lockedPathsClean?: boolean;
   violatedPaths?: string[];
   inspectedCommitCount?: number;
-  reconciledPrState: ReconciledPrState;
+  /** A pending observation can have no prior verified PR evidence. */
+  reconciledPrState: ReconciledPrState | "unknown";
   reconciledPrUrl?: string;
   verificationNotes?: string[];
 }
@@ -240,7 +248,8 @@ export type OrchestratorAction =
 export interface OrchestratorDirective {
   action: OrchestratorAction;
   reason: string;
-  remainingTurnBudget: number;
+  /** Always null: the bridge has no turn limit. */
+  remainingTurnBudget: null;
   /** Browser handoffs only: why the turn is waiting, when the bridge knows. */
   condition?: BrowserCondition;
 }
@@ -252,6 +261,11 @@ export interface HandoffResultEnvelopeV2 {
   remoteSessionKey?: string;
   remoteSessionUrl?: string;
   turnNumber: number;
+  turnId: string;
+  dispatchState: DispatchState;
+  rawReplyText?: string;
+  verificationPending: boolean;
+  verificationError?: string;
   runId: string;
   lifecycleStatus: LifecycleStatus;
   reported?: ReportedResult;
@@ -281,7 +295,8 @@ export interface SessionRecord {
   remoteSessionUrl?: string;
   worktreeName?: string;
   lifecycleStatus: LifecycleStatus;
-  maxAutonomousTurns: number;
+  /** Legacy input field. Stored sessions always return null. */
+  maxAutonomousTurns: number | null;
   sameBlockerStreak: number;
   lastBlockerFingerprint?: string;
   verifiedPublishHeadSha?: string;

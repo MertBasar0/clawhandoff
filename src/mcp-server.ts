@@ -5,8 +5,10 @@ import {
   AbortHandoffInputSchema,
   AttachHandoffInputSchema,
   ContinueHandoffInputSchema,
+  InspectHandoffInputSchema,
   PreflightInputSchema,
   ReconcileHandoffInputSchema,
+  RetryVerificationInputSchema,
   StartHandoffInputSchema,
   VerifyGitInputSchema,
 } from "./schema.js";
@@ -151,6 +153,33 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
       } catch (err) {
         return formatToolError(err);
       }
+    },
+  );
+
+  server.registerTool(
+    "bridge_handoff_inspect",
+    {
+      title: "Read Stored Handoff Turn",
+      description: "Reads the current turn, exact saved reply and verification status from the local store without polling, dispatching or using a turn.",
+      annotations: { readOnlyHint: true },
+      inputSchema: InspectHandoffInputSchema.shape,
+    },
+    async (args) => {
+      try { return formatToolSuccess(service.inspectHandoff(args)); }
+      catch (err) { return formatToolError(err); }
+    },
+  );
+
+  server.registerTool(
+    "bridge_retry_verification",
+    {
+      title: "Retry Verification of a Saved Reply",
+      description: "Retries only the pending Git and PR observations for the exact handoff and turn. Does not resend the prompt or authorize publication.",
+      inputSchema: RetryVerificationInputSchema.shape,
+    },
+    async (args) => {
+      try { return formatToolSuccess(await service.retryVerification(args)); }
+      catch (err) { return formatToolError(err); }
     },
   );
 

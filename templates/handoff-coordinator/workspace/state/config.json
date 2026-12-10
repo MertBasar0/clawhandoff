@@ -6,6 +6,5 @@
   },
   "defaultTargetId": null,
   "defaultPublisherOwner": "remote_gated",
-  "defaultMaxAutonomousTurns": 4,
   "defaultLockedPaths": []
 }

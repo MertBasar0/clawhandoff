@@ -3,8 +3,28 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { BridgeService } from "../src/bridge-service.js";
+import { GitVerifier } from "../src/git-verifier.js";
+import { compileInitialHandoffPrompt } from "../src/prompt-compiler.js";
 import { BridgeError, type BridgeConfig } from "../src/types.js";
 import { createTempGitFixture } from "./helpers/git-fixture.js";
+
+test("Stage 1 requests a local candidate when branch pushes are disabled", () => {
+  const prompt = (allowBranchPush: boolean) => compileInitialHandoffPrompt({
+    handoffId: "test",
+    envelope: {
+      schemaVersion: "0.2", requestId: "stage-1", workspaceId: "test", title: "Prepare the candidate", outcome: "Report the commit.",
+      mode: "publish_unchanged", publisherOwner: "remote_gated",
+      gitContext: { repoId: "example/repo", pinnedBaseCommitSha: "a".repeat(40) },
+      requestedCapabilities: { allowCodeEdit: true, allowBranchPush, allowManagedPublishStage: false },
+      advisoryInstructions: [], priorEvidence: [], acceptanceCriteria: [],
+    },
+  });
+  const local = prompt(false);
+  assert.match(local, /Keep the candidate commit and ref local\. Do not push a branch/);
+  assert.match(local, /Report the local candidate ref and return its exact 40-char `candidateCommitSha`/);
+  assert.doesNotMatch(local, /Push or identify/);
+  assert.match(prompt(true), /Push or identify the reachable candidate Git ref/);
+});
 
 async function preparePublication(t: TestContext, reportedSha?: string) {
   const fixture = createTempGitFixture();
@@ -60,6 +80,76 @@ test("Stage 1 must bind the target's reported commit to the reachable head", asy
   await assert.rejects(gate.authorize, (err: unknown) =>
     err instanceof BridgeError && err.code === "CONTRACT_VIOLATION");
   assert.equal(JSON.parse(readFileSync(gate.statePath, "utf8")).rpcCounts["chat.send"] ?? 0, 0);
+});
+
+test("an unpushed candidate in the selected worktree must stay at its reported SHA through authorization", async (t) => {
+  const fixture = createTempGitFixture();
+  const base = fixture.commitFile("locked.txt", "base", "base");
+  fixture.git(["push", "origin", "main"]);
+  const worktree = join(fixture.rootDir, "issue-worktree");
+  const branch = "issue/fix";
+  fixture.git(["worktree", "add", "-b", branch, worktree, base]);
+  const candidate = fixture.commitFile("fix.txt", "fix", "fix", worktree);
+  const tree = fixture.revParse("HEAD^{tree}", worktree);
+  assert.deepEqual(fixture.git(["rev-list", "--all"], fixture.originBareDir).split(/\r?\n/), [base]);
+  const statePath = join(fixture.rootDir, "gateway.json");
+  const previous = process.env.FAKE_GATEWAY_STATE_FILE;
+  process.env.FAKE_GATEWAY_STATE_FILE = statePath;
+  const reply = (ref: string | undefined, disposition: string) => ({
+    replyText: "```handoff-result\n" + JSON.stringify({ disposition, candidateRef: ref, candidateCommitSha: candidate,
+      summaryDelta: disposition, blockers: [], claimedChecks: [] }) + "\n```",
+  });
+  writeFileSync(statePath, JSON.stringify({ openPrs: [], queuedTurnReplies: [
+    reply(branch, "ready_for_publish_gate"), reply(branch, "completed"), reply("HEAD", "ready_for_publish_gate"),
+    reply(undefined, "ready_for_publish_gate"), reply(branch, "ready_for_publish_gate"),
+  ] }));
+  const service = new BridgeService({ dataDir: fixture.rootDir, ghCliPath: resolve("test/helpers/fake-gh-cli.mjs"),
+    targets: { robo: { targetId: "robo", url: "https://gateway.example", authMode: "direct-token",
+      agentId: "main", cliPath: resolve("test/helpers/fake-openclaw-cli.mjs") } } });
+  t.after(async () => {
+    await service.close();
+    if (previous === undefined) delete process.env.FAKE_GATEWAY_STATE_FILE;
+    else process.env.FAKE_GATEWAY_STATE_FILE = previous;
+    fixture.cleanup();
+  });
+  const start = (requestId: string, allowBranchPush = false) => service.startHandoff({ targetId: "robo", envelope: {
+    schemaVersion: "0.2", requestId, workspaceId: "test", title: "Prepare local fix", outcome: "Verify local commit.",
+    mode: "implement", publisherOwner: "remote_gated",
+    gitContext: { repoId: "example/repo", localRepoPath: worktree, remoteUrlOrPath: fixture.originBareDir,
+      pinnedBaseCommitSha: base, expectedTreeSha: tree, lockedPaths: ["locked.txt"] },
+    requestedCapabilities: { allowCodeEdit: true, allowBranchPush, allowManagedPublishStage: false },
+    acceptanceCriteria: ["Verify the exact local candidate before publication"],
+  } });
+  const ready = await start("local-branch");
+  assert.equal(ready.observed.candidateSource, "local_worktree", JSON.stringify(ready.observed));
+  assert.equal(ready.observed.observedHeadSha, candidate);
+  assert.equal(ready.observed.treeMatchesExpected, true);
+  assert.equal(ready.observed.lockedPathsClean, true);
+  assert.equal(ready.orchestratorDirective.action, "AUTHORIZE_REMOTE_PUBLISH");
+  const authorize = () => service.continueHandoff({ handoffId: ready.handoffId, intent: "authorize_publish", message: "Publish the verified commit." });
+  fixture.git(["checkout", "--detach", base], worktree);
+  await assert.rejects(authorize, (e: unknown) => e instanceof BridgeError && e.code === "CONTRACT_VIOLATION");
+  assert.equal(JSON.parse(readFileSync(statePath, "utf8")).rpcCounts["chat.send"] ?? 0, 0);
+  fixture.git(["checkout", "--detach", candidate], worktree);
+  await authorize();
+  assert.equal(JSON.parse(readFileSync(statePath, "utf8")).rpcCounts["chat.send"], 1);
+  const detached = await start("local-detached");
+  assert.equal(detached.observed.candidateSource, "local_worktree");
+  assert.equal(detached.orchestratorDirective.action, "AUTHORIZE_REMOTE_PUBLISH");
+  assert.equal((await start("local-sha-only")).orchestratorDirective.action, "AUTHORIZE_REMOTE_PUBLISH");
+  const remote = await start("remote-branch", true);
+  assert.equal(remote.observed.reachableRefVerified, false);
+  assert.equal(remote.observed.candidateSource, undefined);
+  assert.notEqual(remote.orchestratorDirective.action, "AUTHORIZE_REMOTE_PUBLISH");
+  const verifier = new GitVerifier(fixture.rootDir);
+  const params = { remoteUrlOrPath: fixture.originBareDir, localRepoPath: worktree, candidateRef: candidate,
+    pinnedBaseCommitSha: base, worktreeCandidate: { path: worktree, commitSha: candidate, required: true } };
+  assert.equal((await verifier.verifyCandidate(params)).observedHeadSha, candidate);
+  assert.equal((await verifier.verifyCandidate({ ...params, worktreeCandidate: { ...params.worktreeCandidate, path: fixture.workRepoDir } })).reachableRefVerified, false);
+  const rejected = await verifier.verifyCandidate({ ...params, expectedTreeSha: fixture.revParse("HEAD^{tree}", fixture.workRepoDir), lockedPaths: ["fix.txt"] });
+  assert.equal(rejected.lockedPathsClean, false);
+  assert.equal(rejected.treeMatchesExpected, false);
+  assert.deepEqual(fixture.git(["rev-list", "--all"], fixture.originBareDir).split(/\r?\n/), [base]);
 });
 
 test("Stage 2 rejects a moved ref on repeated authorization before sending a publish message", async (t) => {

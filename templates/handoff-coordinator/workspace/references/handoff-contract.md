@@ -16,7 +16,7 @@ Every handoff selects exactly one publication owner before Turn 1:
 - `observed`: Independently verified by the bridge (`reachableRefVerified`, `observedHeadSha`, `observedTreeSha`, `baseIsAncestor`, `lockedPathsClean`, `violatedPaths`, `reconciledPrState`, `reconciledPrUrl`).
 - Any history commit touching a `lockedPaths` entry between `pinnedSourceCommitSha` and `observedHeadSha` fails verification, even if reverted in a subsequent commit.
 
-## 3. Stagnation & budget discipline
+## 3. Repeated blockers and new evidence
 
 - Each `CONTINUE_AUTONOMOUSLY` turn must supply concrete new commit-bound evidence (`evidenceRefs` with `claim` + `sourceRef`) or updated source coordinates (`updatedSourceCommitSha`).
 - Repeating the same blocker twice without new commit or evidence progress escalates cleanly (`ESCALATE_TO_HUMAN`) instead of looping forever.

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import childProcess, { type SpawnOptions } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { githubCloneUrl, parseCandidateRef } from "../src/candidate-ref.js";
@@ -54,7 +56,9 @@ test("GitVerifier fetches a candidate from the repository that holds it and refu
       pinnedBaseCommitSha: base,
       pinnedSourceCommitSha: base,
     };
-    assert.equal((await verifier.verifyCandidate(params)).reachableRefVerified, false);
+    const absent = await verifier.verifyCandidate(params);
+    assert.equal(absent.reachableRefVerified, false);
+    assert.equal(absent.verificationError, undefined);
     const fromFork = await verifier.verifyCandidate({ ...params, candidateRemoteUrlOrPath: forkDir });
     assert.equal(fromFork.reachableRefVerified, true);
     assert.equal(fromFork.observedHeadSha, candidate.toLowerCase());
@@ -245,32 +249,43 @@ test("GitVerifier borrows common object store from linked Git worktrees for delt
   }
 });
 
-test("GitVerifier kills the full git child+grandchild process tree on fetch timeout", async () => {
+test("GitVerifier kills the full git child+grandchild process tree on fetch timeout", async (t) => {
   const fixture = createTempGitFixture();
   const dataDir = mkdtempSync(join(tmpdir(), "clawhandoff-timeout-tree-"));
-  const pidFile = join(dataDir, "grandchild.pid");
-  const sshScript = join(dataDir, "fake-ssh.mjs");
-  const prevSsh = process.env.GIT_SSH_COMMAND;
+  const pidFile = join(dataDir, "children.json");
+  const fetchScript = join(dataDir, "slow-fetch.mjs");
+  const simulatedSource = "https://example.invalid/timeout-fixture.git";
 
   writeFileSync(
-    sshScript,
+    fetchScript,
     [
       'import { spawn } from "node:child_process";',
       'import { writeFileSync } from "node:fs";',
       `const sub = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });`,
-      `writeFileSync(${JSON.stringify(pidFile)}, String(sub.pid), "utf8");`,
+      `writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify([process.pid, sub.pid]), "utf8");`,
       "setInterval(() => {}, 1000);",
     ].join("\n"),
     "utf8",
   );
-  // Forward-slash paths keep Git's sh-parsed GIT_SSH_COMMAND portable across Windows and POSIX.
-  process.env.GIT_SSH_COMMAND = `"${process.execPath.replace(/\\/g, "/")}" "${sshScript.replace(/\\/g, "/")}"`;
+  // Substitute only the synthetic fetch process; runGit still starts the timer, spawns real
+  // OS processes, terminates the process tree and handles the child's close event.
+  const spawn = childProcess.spawn;
+  const hook = t.mock.method(childProcess, "spawn", (command: string, args: string[], opts: SpawnOptions) =>
+    command === "git" && args.includes("fetch") && args.includes(simulatedSource)
+      ? spawn(process.execPath, [fetchScript], opts)
+      : spawn(command, args, opts));
+  syncBuiltinESMExports();
+  const alive = (pid: number) => {
+    try { process.kill(pid, 0); return true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
+  };
+  let pids: number[] = [];
 
   try {
     const base = fixture.commitFile("README.md", "base\n", "base commit");
-    const verifier = new GitVerifier(dataDir, { fetchTimeoutMs: 400 });
+    const verifier = new GitVerifier(dataDir, { fetchTimeoutMs: 800 });
     const observed = await verifier.verifyCandidate({
-      remoteUrlOrPath: "ssh://git@127.0.0.1/example/repo.git",
+      remoteUrlOrPath: simulatedSource,
       localRepoPath: fixture.workRepoDir,
       candidateRef: "refs/heads/main",
       pinnedBaseCommitSha: base,
@@ -278,31 +293,20 @@ test("GitVerifier kills the full git child+grandchild process tree on fetch time
 
     assert.equal(observed.reachableRefVerified, false);
     assert.match((observed.verificationNotes ?? []).join("\n"), /timed out/i);
-    assert.equal(existsSync(pidFile), true, "fake ssh helper must have spawned grandchild before timeout");
-
-    const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
-    assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
-
-    // Allow OS process-tree teardown (taskkill /T /F on win32) a brief moment to reap the grandchild.
-    let alive = true;
-    for (let i = 0; i < 15 && alive; i += 1) {
-      try {
-        process.kill(grandchildPid, 0);
-        await new Promise((r) => setTimeout(r, 100));
-      } catch {
-        alive = false;
-      }
+    assert.match(observed.verificationError ?? "", /timed out/i);
+    assert.equal(existsSync(pidFile), true, "fetch helper must have started its grandchild");
+    pids = JSON.parse(readFileSync(pidFile, "utf8")) as number[];
+    assert.equal(pids.length, 2);
+    assert.ok(pids.every((pid) => Number.isInteger(pid) && pid > 0));
+    for (let i = 0; i < 25 && pids.some(alive); i++) {
+      await new Promise((r) => setTimeout(r, 100));
     }
-    try {
-      if (alive) process.kill(grandchildPid, "SIGKILL");
-    } catch {
-      // Already exited.
-    }
-    assert.equal(alive, false, `Grandchild PID ${grandchildPid} should be terminated with git fetch timeout`);
+    assert.deepEqual(pids.filter(alive), [], "both fetch and its grandchild should have exited");
   } finally {
-    if (prevSsh === undefined) delete process.env.GIT_SSH_COMMAND;
-    else process.env.GIT_SSH_COMMAND = prevSsh;
+    hook.mock.restore();
+    syncBuiltinESMExports();
+    for (const pid of pids) if (alive(pid)) process.kill(pid, "SIGKILL");
     fixture.cleanup();
-    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

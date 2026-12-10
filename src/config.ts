@@ -199,9 +199,13 @@ const BridgeTargetSchema: z.ZodType<BridgeTargetConfig, z.ZodTypeDef, unknown> =
 const BridgeConfigFileSchema = z.object({
   dataDir: z.string().min(1).optional(),
   ghCliPath: z.string().min(1).optional(),
+  git: z.object({
+    commandTimeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
+    fetchTimeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
+  }).strict().optional(),
   defaultPublisherOwner: PublisherOwnerConfigSchema.optional(),
   defaultWaitBudgetMs: z.number().int().min(0).max(120_000).optional(),
-  defaultMaxAutonomousTurns: z.number().int().min(1).max(15).optional(),
+  defaultMaxAutonomousTurns: z.number().int().nonnegative().nullable().optional(),
   targets: z.record(z.string(), BridgeTargetSchema),
 });
 
@@ -242,9 +246,9 @@ export function loadBridgeConfig(explicitConfigPath?: string): BridgeConfig {
     return {
       dataDir: parsed.data.dataDir ?? defaultDataDir,
       ghCliPath: parsed.data.ghCliPath ?? process.env.CLAWHANDOFF_GH_CLI,
+      git: parsed.data.git,
       defaultPublisherOwner: parsed.data.defaultPublisherOwner ?? envPublisherOwner ?? "remote_gated",
       defaultWaitBudgetMs: parsed.data.defaultWaitBudgetMs,
-      defaultMaxAutonomousTurns: parsed.data.defaultMaxAutonomousTurns,
       targets: parsed.data.targets,
     };
   }

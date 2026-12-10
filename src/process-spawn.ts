@@ -6,12 +6,16 @@ export function killProcessTree(child: ChildProcess): void {
   const pid = child.pid;
   if (!pid) return;
   if (process.platform === "win32") {
-    execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Already exited.
-      }
+    // .NET's native process-tree walk works in restricted Windows sessions where
+    // taskkill cannot enumerate descendants. Older hosts may have only taskkill.
+    const command = `$ErrorActionPreference='Stop'; [Diagnostics.Process]::GetProcessById(${pid}).Kill($true)`;
+    execFile("pwsh.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
+      windowsHide: true, timeout: 3_000,
+    }, (error) => {
+      if (!error || child.exitCode !== null || child.signalCode !== null) return;
+      execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 3_000 }, () => {
+        try { child.kill("SIGKILL"); } catch { /* Already exited. */ }
+      });
     });
     return;
   }

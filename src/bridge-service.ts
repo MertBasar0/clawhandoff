@@ -53,6 +53,7 @@ import {
   type OrchestratorAction,
   type ObservedResult,
   type PreflightResult,
+  type ReportedResult,
   type SessionRecord,
   type TargetTransport,
   type TurnRecord,
@@ -78,6 +79,11 @@ interface DirectiveOverride {
   action: OrchestratorAction;
   reason: string;
   condition?: BrowserCondition;
+}
+
+function hasPendingReply(turn: TurnRecord): turn is TurnRecord & { rawReplyText: string; reported: ReportedResult } {
+  return (turn.dispatchState === "dispatched" || turn.dispatchState === "uncertain")
+    && typeof turn.rawReplyText === "string" && turn.reported !== undefined;
 }
 
 export class BridgeService {
@@ -108,7 +114,7 @@ export class BridgeService {
     this.config = config;
     const dbPath = join(config.dataDir, "bridge-state.sqlite");
     this.store = new BridgeStore(dbPath);
-    this.gitVerifier = new GitVerifier(config.dataDir);
+    this.gitVerifier = new GitVerifier(config.dataDir, config.git);
     this.githubReconciler = new GitHubReconciler(config.ghCliPath);
   }
 
@@ -436,7 +442,8 @@ export class BridgeService {
     envelope: unknown;
     worktreeName?: string;
     waitBudgetMs?: number;
-    maxAutonomousTurns?: number;
+    /** @deprecated Accepted for compatibility; handoffs have no turn limit. */
+    maxAutonomousTurns?: number | null;
   }): Promise<HandoffResultEnvelopeV2> {
     const normalized = validateAndNormalizeEnvelope(
       params.envelope,
@@ -497,8 +504,6 @@ export class BridgeService {
     const turnId = `turn_${randomUUID()}`;
     const idempotencyKey = `idem_${randomUUID()}`;
     const now = new Date().toISOString();
-    const maxAutonomousTurns =
-      params.maxAutonomousTurns ?? this.config.defaultMaxAutonomousTurns ?? 5;
 
     const promptText = compileInitialHandoffPrompt({
       handoffId,
@@ -548,7 +553,7 @@ export class BridgeService {
       remoteSessionKey,
       remoteSessionUrl: initialRemoteSessionUrl,
       lifecycleStatus: "running",
-      maxAutonomousTurns,
+      maxAutonomousTurns: null,
       sameBlockerStreak: 0,
       createdAt: now,
       updatedAt: now,
@@ -572,12 +577,44 @@ export class BridgeService {
     });
   }
 
+  /** Read one consistent local snapshot without contacting the target, Git, or GitHub. */
+  inspectHandoff(params: { handoffId: string; expectedTurnId?: string }): HandoffResultEnvelopeV2 {
+    return this.store.withTransaction(() => {
+      const session = this.requireSession(params.handoffId);
+      const turn = this.requireLatestTurn(params.handoffId, params.expectedTurnId);
+      return this.buildEnvelopeFromRecords(session, turn);
+    }, "read");
+  }
+
+  /** Unlike attach, a retry can never issue a prompt or operate on a replacement turn. */
+  async retryVerification(params: { handoffId: string; turnId: string }): Promise<HandoffResultEnvelopeV2> {
+    const session = this.requireSession(params.handoffId);
+    const turn = this.requireLatestTurn(params.handoffId);
+    if (turn.turnId !== params.turnId) {
+      throw new BridgeError("INVALID_CONTRACT_CONFLICT", "The selected verification belongs to an earlier turn.");
+    }
+    if (!hasPendingReply(turn)) {
+      if (turn.dispatchState === "settled" && turn.rawReplyText) return this.buildEnvelopeFromRecords(session, turn);
+      throw new BridgeError("INVALID_INPUT", "This turn has no reply awaiting verification.");
+    }
+    if (this.inFlightMutations.has(params.handoffId)) {
+      throw new BridgeError("BUSY_ACTIVE_TURN", "This handoff is already being processed.");
+    }
+    this.inFlightMutations.add(params.handoffId);
+    try {
+      return await this.verifyCheckpoint(session, turn);
+    } finally {
+      this.inFlightMutations.delete(params.handoffId);
+    }
+  }
+
   async attachHandoff(params: {
     handoffId: string;
+    expectedTurnId?: string;
     waitBudgetMs?: number;
   }): Promise<HandoffResultEnvelopeV2> {
     const session = this.requireSession(params.handoffId);
-    const latestTurn = this.requireLatestTurn(params.handoffId);
+    const latestTurn = this.requireLatestTurn(params.handoffId, params.expectedTurnId);
 
     if (latestTurn.dispatchState === "aborted") return this.buildEnvelopeFromRecords(session, latestTurn);
     if (
@@ -598,6 +635,7 @@ export class BridgeService {
 
     this.inFlightMutations.add(params.handoffId);
     try {
+      if (hasPendingReply(latestTurn)) return await this.verifyCheckpoint(session, latestTurn);
       const target = this.targetForSession(session);
       const waitBudgetMs = params.waitBudgetMs ?? this.config.defaultWaitBudgetMs ?? 30_000;
       if (target.transport === "browser") {
@@ -1521,9 +1559,6 @@ export class BridgeService {
       }
 
       const nextTurnNumber = latestTurn.turnNumber + 1;
-      if (nextTurnNumber > session.maxAutonomousTurns) {
-        throw new BridgeError("AUTONOMOUS_BUDGET_EXHAUSTED", "Autonomous turn budget exhausted. Report progress and remaining blockers instead of dispatching another turn.");
-      }
       let promptText: string;
       let authorizedHead: { ref: string; sha: string; treeSha: string } | undefined;
 
@@ -1552,7 +1587,12 @@ export class BridgeService {
         if (!candidateRef) {
           throw new BridgeError("CONTRACT_VIOLATION", "A reachable candidate ref is required before publication.");
         }
-        const observed = await this.observeCandidate(session, candidateRef, latestTurn.reported?.prUrl);
+        const observed = await this.observeCandidate(session, candidateRef, latestTurn.reported, {
+          requireWorktreeCandidate: latestTurn.observed?.candidateSource === "local_worktree",
+        });
+        if (latestTurn.observed?.candidateSource === "local_worktree" && !observed.reachableRefVerified) {
+          throw new BridgeError("CONTRACT_VIOLATION", observed.verificationNotes?.[0] ?? "Cannot verify the selected worktree candidate.");
+        }
         const update = session.envelope.gitContext.updatePullRequest;
         if (observed.reconciledPrState === "open_verified") {
           throw new BridgeError(
@@ -1667,23 +1707,32 @@ export class BridgeService {
   private async observeCandidate(
     session: SessionRecord,
     candidateRef?: string,
-    reportedPrUrl?: string,
-    remoteSource = session.remoteUrlOrPath ?? session.localRepoPath,
-    preferPullRequestHead = true,
+    reported?: ReportedResult,
+    options: { remoteSource?: string; requireWorktreeCandidate?: boolean; preferPullRequestHead?: boolean } = {},
   ): Promise<ObservedResult> {
+    const reportedPrUrl = reported?.prUrl;
+    const remoteSource = options.remoteSource ?? session.remoteUrlOrPath ?? session.localRepoPath;
+    const preferPullRequestHead = options.preferPullRequestHead ?? true;
     const ledger = this.store.getPublicationLedger(session.handoffId);
     let git: ObservedResult = { reachableRefVerified: false, reconciledPrState: "none" };
     if (candidateRef && remoteSource) {
       // A target may report owner/repo:<ref>. A ref in another repository is fetched from GitHub.
       const location = parseCandidateRef(candidateRef, session.repoId);
+      const worktree = this.resolveExecutionCwd(session);
+      const worktreeCandidate = worktree && !options.remoteSource && !candidateRef.includes(":") &&
+        session.publisherOwner === "remote_gated" && !session.envelope.requestedCapabilities.allowBranchPush &&
+        reported?.candidateCommitSha && candidateRef === (reported.candidateRef ?? reported.candidateCommitSha)
+        ? { path: worktree, commitSha: reported.candidateCommitSha, required: options.requireWorktreeCandidate === true }
+        : undefined;
       const prUrl = reportedPrUrl ?? ledger.prUrl;
-      const prHead = location && prUrl && preferPullRequestHead
+      const prHead = location && prUrl && preferPullRequestHead && !worktreeCandidate?.required
         ? await this.candidatePullRequestHead(session, location, prUrl)
         : undefined;
       git = location
-        ? await this.verifyCandidateLocation(session, remoteSource, location, prHead)
+        ? await this.verifyCandidateLocation(session, remoteSource, location, prHead, worktreeCandidate)
         : { ...git, verificationNotes: [`Refusing candidateRef "${candidateRef}": expected a plain Git ref or owner/repo:<ref>.`] };
     }
+    if (git.verificationError) throw new BridgeError("GIT_VERIFICATION_FAILED", git.verificationError);
     if (session.publisherOwner === "none" && !reportedPrUrl && !ledger.attempted && !ledger.prUrl) return git;
 
     const update = session.envelope.gitContext.updatePullRequest;
@@ -1701,6 +1750,7 @@ export class BridgeService {
         ...git,
         reconciledPrState: foreign ? "uncertain_in_flight" : pr.prState,
         reconciledPrUrl: pr.prUrl,
+        verificationError: pr.verificationError,
         verificationNotes: [...(git.verificationNotes ?? []), pr.note, ...(foreign ? [foreign] : [])],
       };
     }
@@ -1714,7 +1764,7 @@ export class BridgeService {
       priorUrl: ledger.prUrl,
       reportedPrUrl,
     });
-    return { ...git, reconciledPrState: pr.prState, reconciledPrUrl: pr.prUrl };
+    return { ...git, reconciledPrState: pr.prState, reconciledPrUrl: pr.prUrl, verificationError: pr.verificationError };
   }
 
   /**
@@ -1747,19 +1797,31 @@ export class BridgeService {
     remoteSource: string,
     location: CandidateRefLocation,
     prHead: PullRequestHead | undefined,
+    worktreeCandidate?: { path: string; commitSha: string; required: boolean },
   ): Promise<ObservedResult> {
-    const verify = (candidateRef: string, candidateRemoteUrlOrPath?: string) => this.gitVerifier.verifyCandidate({
+    const verify = (
+      candidateRef: string,
+      candidateRemoteUrlOrPath?: string,
+      candidateWorktree?: { path: string; commitSha: string; required: boolean },
+    ) => this.gitVerifier.verifyCandidate({
       remoteUrlOrPath: remoteSource,
       ...(candidateRemoteUrlOrPath ? { candidateRemoteUrlOrPath } : {}),
       localRepoPath: session.localRepoPath,
+      ...(candidateWorktree ? { worktreeCandidate: candidateWorktree } : {}),
       candidateRef,
       pinnedBaseCommitSha: session.pinnedBaseCommitSha,
       pinnedSourceCommitSha: session.pinnedSourceCommitSha,
       expectedTreeSha: session.expectedTreeSha,
       lockedPaths: session.lockedPaths,
     });
-    const configured = await verify(location.ref, location.repository ? githubCloneUrl(location.repository) : undefined);
-    if (!prHead || (configured.reachableRefVerified && configured.observedHeadSha === prHead.headSha)) return configured;
+    const configured = await verify(
+      location.ref,
+      location.repository ? githubCloneUrl(location.repository) : undefined,
+      worktreeCandidate,
+    );
+    if (!prHead || configured.verificationError || (configured.reachableRefVerified && configured.observedHeadSha === prHead.headSha)) {
+      return configured;
+    }
 
     const pullRef = `refs/pull/${prHead.number}/head`;
     const why = configured.reachableRefVerified
@@ -1812,8 +1874,11 @@ export class BridgeService {
     }
 
     // An explicitly named remote is the caller's choice and is not replaced by a pull request head.
-    const observed = await this.observeCandidate(session, params.candidateRef, latestTurn.reported?.prUrl, remoteSource,
-      params.remoteUrlOrPath === undefined);
+    const observed = await this.observeCandidate(session, params.candidateRef, latestTurn.reported, {
+      remoteSource: params.remoteUrlOrPath,
+      requireWorktreeCandidate: latestTurn.observed?.candidateSource === "local_worktree",
+      preferPullRequestHead: params.remoteUrlOrPath === undefined,
+    });
     const verifiedPublishHeadSha = this.verifiedHead(session, observed);
 
     const evaluated = evaluateOrchestratorDirective({
@@ -1821,8 +1886,6 @@ export class BridgeService {
       publicationAttempted: this.store.getPublicationLedger(session.handoffId).attempted,
       lifecycleStatus: session.lifecycleStatus,
       publisherOwner: session.publisherOwner,
-      turnNumber: latestTurn.turnNumber,
-      maxAutonomousTurns: session.maxAutonomousTurns,
       // Rechecking this turn is not another response from the target.
       priorSameBlockerStreak: Math.max(0, session.sameBlockerStreak - 1),
       priorBlockerFingerprint: session.lastBlockerFingerprint,
@@ -1848,22 +1911,26 @@ export class BridgeService {
 
   async abortHandoff(params: {
     handoffId: string;
+    expectedTurnId?: string;
     localOnly?: boolean;
     reason?: string;
   }): Promise<HandoffResultEnvelopeV2> {
     const session = this.requireSession(params.handoffId);
-    const turn = this.requireLatestTurn(params.handoffId);
+    const turn = this.requireLatestTurn(params.handoffId, params.expectedTurnId);
     if (turn.dispatchState === "aborted" || turn.dispatchState === "settled" || turn.dispatchState === "failed") {
       return this.buildEnvelopeFromRecords(session, turn);
     }
     const recordedTransport = this.sessionTransport(session);
+    if (hasPendingReply(turn) && !params.localOnly) {
+      throw new BridgeError("INVALID_CONTRACT_CONFLICT", "The target already replied. Retry verification of the saved reply.");
+    }
     // Local-only abandonment never touches Chrome or remote processes, even if the operator changed the target URL.
     if (params.localOnly || (recordedTransport !== "gateway" && turn.dispatchState === "prepared")) {
       if (recordedTransport === "gateway") {
         throw new BridgeError("INVALID_INPUT", "localOnly applies to non-Gateway handoffs or existing browser chats.");
       }
       if (!this.store.markAborted(session.handoffId, turn.turnId, params.reason ?? `Local ${recordedTransport} handoff closed.`,
-        new Date().toISOString(), turn.dispatchState)) {
+        new Date().toISOString(), turn.dispatchState, Boolean(params.localOnly && hasPendingReply(turn)))) {
         throw new BridgeError("BUSY_ACTIVE_TURN", "The turn changed while closing the handoff. Attach to check its current state.");
       }
       return this.buildEnvelopeFromRecords(this.requireSession(session.handoffId), this.requireLatestTurn(session.handoffId));
@@ -1912,17 +1979,21 @@ export class BridgeService {
    * Unlike abort, the handoff stays open. A fresh attach runs first, so a turn the bridge can
    * still resolve is resolved normally instead.
    */
-  async reconcileUncertainTurn(params: { handoffId: string; reason: string }): Promise<HandoffResultEnvelopeV2> {
+  async reconcileUncertainTurn(params: { handoffId: string; reason: string; expectedTurnId?: string }): Promise<HandoffResultEnvelopeV2> {
     const reason = params.reason.trim();
     if (reason.length < 10) {
       throw new BridgeError("INVALID_INPUT", "Give the reason the uncertain turn can be closed (what you checked on the target).");
     }
-    const attached = await this.attachHandoff({ handoffId: params.handoffId, waitBudgetMs: 0 });
+    const selected = this.requireLatestTurn(params.handoffId, params.expectedTurnId);
+    if (params.expectedTurnId && (selected.dispatchState !== "uncertain" || hasPendingReply(selected))) {
+      throw new BridgeError("INVALID_CONTRACT_CONFLICT", "Only the selected uncertain turn without a saved reply can be closed.");
+    }
+    const attached = await this.attachHandoff({ handoffId: params.handoffId, expectedTurnId: selected.turnId, waitBudgetMs: 0 });
     if (attached.lifecycleStatus !== "uncertain") {
       return attached;
     }
     const session = this.requireSession(params.handoffId);
-    const turn = this.requireLatestTurn(params.handoffId);
+    const turn = this.requireLatestTurn(params.handoffId, selected.turnId);
     if (turn.dispatchState !== "uncertain") {
       return this.buildEnvelopeFromRecords(session, turn);
     }
@@ -2042,7 +2113,7 @@ export class BridgeService {
       const error = `Gateway rejected the opening turn: ${JSON.stringify(result.runError)}`;
       this.store.settleTurn({ handoffId, turnId, lifecycleStatus: "failed", dispatchState: "failed",
         observed: { reachableRefVerified: false, reconciledPrState: "none", verificationNotes: [error] },
-        directive: { action: "ESCALATE_TO_HUMAN", reason: error, remainingTurnBudget: Math.max(0, session.maxAutonomousTurns - 1) },
+        directive: { action: "ESCALATE_TO_HUMAN", reason: error, remainingTurnBudget: null },
         sameBlockerStreak: 0, errorText: error, now: new Date().toISOString() });
       return;
     }
@@ -2089,8 +2160,6 @@ export class BridgeService {
         mode: session.mode,
         lifecycleStatus: "failed",
         publisherOwner: session.publisherOwner,
-        turnNumber: turn.turnNumber,
-        maxAutonomousTurns: session.maxAutonomousTurns,
         priorSameBlockerStreak: session.sameBlockerStreak,
         priorBlockerFingerprint: session.lastBlockerFingerprint,
         evidenceSourceRefs: session.envelope.priorEvidence.map((item) => item.sourceRef),
@@ -2125,9 +2194,30 @@ export class BridgeService {
       a2aInputRequired,
     });
 
-    const candidateRef = reported.candidateRef ?? session.sourceRemoteRef ??
+    this.store.checkpointReply(turn, rawReply, reported, now);
+    const saved = this.requireLatestTurn(session.handoffId);
+    if (saved.turnId !== turn.turnId || !hasPendingReply(saved)) {
+      return this.inspectHandoff({ handoffId: session.handoffId, expectedTurnId: turn.turnId });
+    }
+    return await this.verifyCheckpoint(session, saved);
+  }
+
+  private async verifyCheckpoint(session: SessionRecord, turn: TurnRecord & { rawReplyText: string; reported: ReportedResult }): Promise<HandoffResultEnvelopeV2> {
+    const reported = turn.reported;
+    const pubLedger = this.store.getPublicationLedger(session.handoffId);
+    const localCandidateSha = session.publisherOwner === "remote_gated" && !session.envelope.requestedCapabilities.allowBranchPush &&
+      this.resolveExecutionCwd(session) ? reported.candidateCommitSha : undefined;
+    const candidateRef = reported.candidateRef ?? localCandidateSha ?? session.sourceRemoteRef ??
       (session.mode === "verify_only" && session.publisherOwner === "none" ? session.pinnedSourceCommitSha : undefined);
-    const observed = await this.observeCandidate(session, candidateRef, reported.prUrl);
+    let observed: ObservedResult;
+    try {
+      observed = await this.observeCandidate(session, candidateRef, reported);
+      if (observed.verificationError) throw new BridgeError("RECONCILIATION_UNCERTAIN", observed.verificationError);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.store.recordVerificationError(turn, message);
+      return this.inspectHandoff({ handoffId: session.handoffId, expectedTurnId: turn.turnId });
+    }
     const verifiedPublishHeadSha = this.verifiedHead(session, observed);
 
     const evaluated = evaluateOrchestratorDirective({
@@ -2135,8 +2225,6 @@ export class BridgeService {
       lifecycleStatus: "settled",
       publicationAttempted: pubLedger.attempted,
       publisherOwner: session.publisherOwner,
-      turnNumber: turn.turnNumber,
-      maxAutonomousTurns: session.maxAutonomousTurns,
       priorSameBlockerStreak: session.sameBlockerStreak,
       priorBlockerFingerprint: session.lastBlockerFingerprint,
       evidenceSourceRefs: session.envelope.priorEvidence.map((item) => item.sourceRef),
@@ -2149,7 +2237,7 @@ export class BridgeService {
       turnId: turn.turnId,
       lifecycleStatus: "settled",
       dispatchState: "settled",
-      rawReplyText: rawReply,
+      rawReplyText: turn.rawReplyText,
       reported,
       observed,
       directive: evaluated.directive,
@@ -2157,13 +2245,10 @@ export class BridgeService {
       lastBlockerFingerprint: evaluated.blockerFingerprint,
       verifiedPublishHeadSha,
       headRef: candidateRef,
-      now,
+      now: new Date().toISOString(),
     });
 
-    return this.buildEnvelopeFromRecords(
-      this.requireSession(session.handoffId),
-      this.requireLatestTurn(session.handoffId),
-    );
+    return this.inspectHandoff({ handoffId: session.handoffId, expectedTurnId: turn.turnId });
   }
 
   private buildRunningOrUncertainResult(
@@ -2172,10 +2257,11 @@ export class BridgeService {
     override?: DirectiveOverride,
   ): HandoffResultEnvelopeV2 {
     const pubLedger = this.store.getPublicationLedger(session.handoffId);
-    const status = turn.dispatchState === "uncertain" ? "uncertain" : "running";
+    const verificationPending = hasPendingReply(turn);
+    const status = turn.dispatchState === "uncertain" && !verificationPending ? "uncertain" : "running";
     const observed: ObservedResult = turn.observed ?? {
       reachableRefVerified: false,
-      reconciledPrState: pubLedger.prState,
+      reconciledPrState: verificationPending && pubLedger.prState === "none" ? "unknown" : pubLedger.prState,
       reconciledPrUrl: pubLedger.prUrl,
       ...(turn.errorText ? { verificationNotes: [turn.errorText] } : {}),
     };
@@ -2183,8 +2269,6 @@ export class BridgeService {
       mode: session.mode,
       lifecycleStatus: status,
       publisherOwner: session.publisherOwner,
-      turnNumber: turn.turnNumber,
-      maxAutonomousTurns: session.maxAutonomousTurns,
       priorSameBlockerStreak: session.sameBlockerStreak,
       priorBlockerFingerprint: session.lastBlockerFingerprint,
       evidenceSourceRefs: session.envelope.priorEvidence.map((item) => item.sourceRef),
@@ -2198,6 +2282,11 @@ export class BridgeService {
       remoteSessionUrl: session.remoteSessionUrl,
       turnNumber: turn.turnNumber,
       runId: turn.runId ?? "pending_reconciliation",
+      turnId: turn.turnId,
+      dispatchState: turn.dispatchState,
+      rawReplyText: turn.rawReplyText,
+      verificationPending,
+      verificationError: verificationPending ? turn.errorText : undefined,
       lifecycleStatus: status,
       reported: turn.reported,
       observed,
@@ -2211,6 +2300,12 @@ export class BridgeService {
     session: SessionRecord,
     turn: TurnRecord,
   ): HandoffResultEnvelopeV2 {
+    if (hasPendingReply(turn)) {
+      return this.buildRunningOrUncertainResult(session, turn, {
+        action: "POLL_ATTACH",
+        reason: turn.errorText ?? "Reply received; candidate verification is pending.",
+      });
+    }
     const pubLedger = this.store.getPublicationLedger(session.handoffId);
     const observed: ObservedResult = turn.observed ?? {
       reachableRefVerified: false,
@@ -2221,15 +2316,13 @@ export class BridgeService {
       ? {
           action: "ESCALATE_TO_HUMAN" as const,
           reason: "Local tracking closed. The bridge did not stop a remote browser run.",
-          remainingTurnBudget: Math.max(0, session.maxAutonomousTurns - turn.turnNumber),
+          remainingTurnBudget: null,
         }
       : turn.directive ??
       evaluateOrchestratorDirective({
         mode: session.mode,
         lifecycleStatus: session.lifecycleStatus,
         publisherOwner: session.publisherOwner,
-        turnNumber: turn.turnNumber,
-        maxAutonomousTurns: session.maxAutonomousTurns,
         priorSameBlockerStreak: session.sameBlockerStreak,
         priorBlockerFingerprint: session.lastBlockerFingerprint,
         evidenceSourceRefs: session.envelope.priorEvidence.map((item) => item.sourceRef),
@@ -2245,6 +2338,10 @@ export class BridgeService {
       remoteSessionUrl: session.remoteSessionUrl,
       turnNumber: turn.turnNumber,
       runId: turn.runId ?? "unassigned",
+      turnId: turn.turnId,
+      dispatchState: turn.dispatchState,
+      rawReplyText: turn.rawReplyText,
+      verificationPending: hasPendingReply(turn),
       lifecycleStatus: session.lifecycleStatus,
       reported: turn.reported,
       observed,
@@ -2260,13 +2357,16 @@ export class BridgeService {
     return s;
   }
 
-  private requireLatestTurn(handoffId: string): TurnRecord {
+  private requireLatestTurn(handoffId: string, expectedTurnId?: string): TurnRecord {
     const t = this.store.getLatestTurn(handoffId);
     if (!t) {
       throw new BridgeError(
         "HANDOFF_NOT_FOUND",
         `No turn records found for handoffId "${handoffId}".`,
       );
+    }
+    if (expectedTurnId && t.turnId !== expectedTurnId) {
+      throw new BridgeError("INVALID_CONTRACT_CONFLICT", "The selected turn changed. Inspect the handoff again.");
     }
     return t;
   }
