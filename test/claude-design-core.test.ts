@@ -238,6 +238,18 @@ test("claudeExistingPeer and claudeListedAddress enforce unique live interactive
   };
   assert.deepEqual(claudeExistingPeer([peer], { title, cliSessionId }), peer);
   assert.equal(claudeListedAddress(listing, title), `${title} [abc123]`);
+  // Claude Code 2.1.341 may insert a recent-activity summary segment between address and interactive · idle · Claude Desktop session.
+  const listingWithActivity = {
+    ...listing,
+    listing: `  ${title} [abc123]  ·  says it was Beklemede kal until 3m ago  ·  interactive  ·  idle  ·  Claude Desktop session  ·  started 4m ago`,
+  };
+  assert.equal(claudeListedAddress(listingWithActivity, title), `${title} [abc123]`);
+  assert.throws(() =>
+    claudeListedAddress(
+      { ...listingWithActivity, listing: listingWithActivity.listing.replace("Claude Desktop session", "Claude CLI session") },
+      title,
+    ),
+  );
   assert.throws(() => claudeExistingPeer([peer, { ...peer, name: "other", sessionId: randomUUID() }], { title, cliSessionId }));
   assert.throws(() => claudeExistingPeer([{ ...peer, kind: "subagent" }], { title, cliSessionId }));
   assert.throws(() => claudeListedAddress({ ...listing, sections: [...listing.sections, ...listing.sections] }, title));

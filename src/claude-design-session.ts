@@ -169,12 +169,14 @@ export function claudeListedAddress(result: unknown, title: string): string {
         line[0]?.toLowerCase().startsWith(title.toLowerCase() + " [") ||
         line[0]?.endsWith(" [" + row.ref + "]"),
     );
+  const hasExactDesktopTripleAt = (parts: string[], idx: number): boolean =>
+    parts[idx] === "interactive" &&
+    parts[idx + 1] === "idle" &&
+    parts[idx + 2] === "Claude Desktop session";
   assert(
     lines.length === 1 &&
       lines[0]![0] === address &&
-      lines[0]![1] === "interactive" &&
-      lines[0]![2] === "idle" &&
-      lines[0]![3] === "Claude Desktop session",
+      (hasExactDesktopTripleAt(lines[0]!, 1) || hasExactDesktopTripleAt(lines[0]!, 2)),
     "Claude list is not an unambiguous Desktop address",
   );
   return address;
