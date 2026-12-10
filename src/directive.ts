@@ -19,22 +19,22 @@ export function evaluateOrchestratorDirective(params: {
   mode?: HandoffMode;
   publicationAttempted?: boolean;
   publisherOwner: PublisherOwner;
-  turnNumber: number;
-  maxAutonomousTurns: number;
+  /** @deprecated Accepted for compatibility; the turn count does not affect a directive. */
+  turnNumber?: number;
+  /** @deprecated Accepted for compatibility; handoffs have no turn limit. */
+  maxAutonomousTurns?: number | null;
   priorSameBlockerStreak: number;
   priorBlockerFingerprint?: string;
   reported?: ReportedResult;
   evidenceSourceRefs?: readonly string[];
   observed: ObservedResult;
 }): DirectiveEvaluation {
-  const remainingTurnBudget = Math.max(0, params.maxAutonomousTurns - params.turnNumber);
-
   if (params.lifecycleStatus === "uncertain") {
     return {
       directive: {
         action: "ESCALATE_TO_HUMAN",
         reason: "The submission or its result could not be confirmed. Attach checks the recorded session without resending. Reconcile it before starting new work.",
-        remainingTurnBudget,
+        remainingTurnBudget: null,
       },
       sameBlockerStreak: params.priorSameBlockerStreak,
       blockerFingerprint: params.priorBlockerFingerprint,
@@ -46,7 +46,7 @@ export function evaluateOrchestratorDirective(params: {
         action: "POLL_ATTACH",
         reason:
           "Target turn is still in progress or awaiting reconciliation. Call bridge_handoff_attach with this handoffId without starting a new run.",
-        remainingTurnBudget,
+        remainingTurnBudget: null,
       },
       sameBlockerStreak: params.priorSameBlockerStreak,
       blockerFingerprint: params.priorBlockerFingerprint,
@@ -58,7 +58,7 @@ export function evaluateOrchestratorDirective(params: {
       directive: {
         action: "ESCALATE_TO_HUMAN",
         reason: `Target run ended in "${params.lifecycleStatus}" state. Inspect observed diagnostics before deciding whether to continue or restart.`,
-        remainingTurnBudget,
+        remainingTurnBudget: null,
       },
       sameBlockerStreak: params.priorSameBlockerStreak,
       blockerFingerprint: params.priorBlockerFingerprint,
@@ -71,7 +71,7 @@ export function evaluateOrchestratorDirective(params: {
       directive: {
         action: "ESCALATE_TO_HUMAN",
         reason: "Publication may already be in flight. Reconcile the recorded PR before taking another action.",
-        remainingTurnBudget,
+        remainingTurnBudget: null,
       },
       sameBlockerStreak: params.priorSameBlockerStreak,
       blockerFingerprint: params.priorBlockerFingerprint,
@@ -83,12 +83,12 @@ export function evaluateOrchestratorDirective(params: {
     const violated = (params.observed.violatedPaths ?? []).join(", ") || "unknown";
     const fingerprint = `violation:locked:${violated}`;
     const streak = fingerprint === params.priorBlockerFingerprint ? params.priorSameBlockerStreak + 1 : 1;
-    if (remainingTurnBudget > 0 && streak < 2 && params.publisherOwner === "remote_gated") {
+    if (streak < 2 && params.publisherOwner === "remote_gated") {
       return {
         directive: {
           action: "CONTINUE_AUTONOMOUSLY",
           reason: `CONTRACT_VIOLATION: Target modified locked path(s) [${violated}] or diverged from pinned base. Do NOT authorize publish. Instruct target via bridge_handoff_continue to reset strictly to the pinned commit/tree, or escalate if intentional.`,
-          remainingTurnBudget,
+          remainingTurnBudget: null,
         },
         sameBlockerStreak: streak,
         blockerFingerprint: fingerprint,
@@ -98,7 +98,7 @@ export function evaluateOrchestratorDirective(params: {
       directive: {
         action: "ESCALATE_TO_HUMAN",
         reason: `CONTRACT_VIOLATION: Target modified locked path(s) [${violated}]. Publication is blocked.`,
-        remainingTurnBudget,
+        remainingTurnBudget: null,
       },
       sameBlockerStreak: streak,
       blockerFingerprint: fingerprint,
@@ -110,7 +110,7 @@ export function evaluateOrchestratorDirective(params: {
       directive: {
         action: "ESCALATE_TO_HUMAN",
         reason: `CONTRACT_VIOLATION: Observed Git Tree-SHA (${params.observed.observedTreeSha ?? "unknown"}) does not match expected immutable Tree-SHA. Publication is blocked.`,
-        remainingTurnBudget,
+        remainingTurnBudget: null,
       },
       sameBlockerStreak: params.priorSameBlockerStreak + 1,
       blockerFingerprint: `violation:tree:${params.observed.observedTreeSha ?? "none"}`,
@@ -132,7 +132,7 @@ export function evaluateOrchestratorDirective(params: {
         action: "ESCALATE_TO_HUMAN",
         reason:
           "Stagnation detected: identical blocker repeated across 2 consecutive turns with no new observed commit or submitted evidence reference. Surface exact evidence and blocker to the user.",
-        remainingTurnBudget,
+        remainingTurnBudget: null,
       },
       sameBlockerStreak,
       blockerFingerprint,
@@ -149,7 +149,7 @@ export function evaluateOrchestratorDirective(params: {
         directive: {
           action: "ESCALATE_TO_HUMAN",
           reason: "Publication is uncertain. Reconcile the existing PR before issuing publication instructions.",
-          remainingTurnBudget,
+          remainingTurnBudget: null,
         },
         sameBlockerStreak,
         blockerFingerprint,
@@ -160,9 +160,9 @@ export function evaluateOrchestratorDirective(params: {
         reported.candidateCommitSha?.toLowerCase() !== params.observed.observedHeadSha) {
       return {
         directive: {
-          action: remainingTurnBudget > 0 ? "CONTINUE_AUTONOMOUSLY" : "ESCALATE_TO_HUMAN",
+          action: "CONTINUE_AUTONOMOUSLY",
           reason: "The target must confirm the full commit it checked matches the reachable candidate head before publication.",
-          remainingTurnBudget,
+          remainingTurnBudget: null,
         },
         sameBlockerStreak,
         blockerFingerprint,
@@ -174,7 +174,7 @@ export function evaluateOrchestratorDirective(params: {
         directive: {
           action: "COMPLETE",
           reason: `Task settled and pull request is verified open (${params.observed.reconciledPrUrl ?? "URL recorded"}). Present final verified outcome to the user.`,
-          remainingTurnBudget,
+          remainingTurnBudget: null,
         },
         sameBlockerStreak: 0,
         blockerFingerprint: undefined,
@@ -183,7 +183,6 @@ export function evaluateOrchestratorDirective(params: {
 
     if (params.publisherOwner === "remote_gated") {
       if (
-        remainingTurnBudget > 0 &&
         params.observed.reachableRefVerified &&
         params.observed.baseIsAncestor === true &&
         params.observed.lockedPathsClean === true
@@ -192,24 +191,22 @@ export function evaluateOrchestratorDirective(params: {
           directive: {
             action: "AUTHORIZE_REMOTE_PUBLISH",
             reason: `Stage-1 candidate commit ${params.observed.observedHeadSha} passed checkout-free Git object verification. Call bridge_handoff_continue(intent="authorize_publish") to unlock Stage-2 managed PR creation for this exact commit.`,
-            remainingTurnBudget,
+            remainingTurnBudget: null,
           },
           sameBlockerStreak: 0,
           blockerFingerprint: undefined,
         };
       }
-      if (remainingTurnBudget > 0) {
-        return {
-          directive: {
-            action: "CONTINUE_AUTONOMOUSLY",
-            reason:
-              "Target reported completion/ready_for_publish_gate, but no reachable candidate Git ref has been verified yet. Ask target to push its candidate branch ref or call bridge_verify_git with the reachable ref.",
-            remainingTurnBudget,
-          },
-          sameBlockerStreak,
-          blockerFingerprint,
-        };
-      }
+      return {
+        directive: {
+          action: "CONTINUE_AUTONOMOUSLY",
+          reason:
+            "Target reported completion/ready_for_publish_gate, but no reachable candidate Git ref has been verified yet. Ask target to push its candidate branch ref or call bridge_verify_git with the reachable ref.",
+          remainingTurnBudget: null,
+        },
+        sameBlockerStreak,
+        blockerFingerprint,
+      };
     }
 
     if (params.publisherOwner === "local") {
@@ -221,7 +218,7 @@ export function evaluateOrchestratorDirective(params: {
           directive: {
             action: "PUBLISH_LOCALLY",
             reason: `Candidate commit ${params.observed.observedHeadSha} passed checkout-free Git verification. Local publisher owner may now publish or present the verified branch to the user.`,
-            remainingTurnBudget,
+            remainingTurnBudget: null,
           },
           sameBlockerStreak: 0,
           blockerFingerprint: undefined,
@@ -236,7 +233,7 @@ export function evaluateOrchestratorDirective(params: {
         directive: {
           action: "COMPLETE",
           reason: "Target reports completion. Check the evidence against the acceptance criteria and present the result; no publication was requested.",
-          remainingTurnBudget,
+          remainingTurnBudget: null,
         },
         sameBlockerStreak: 0,
         blockerFingerprint: undefined,
@@ -245,26 +242,13 @@ export function evaluateOrchestratorDirective(params: {
   }
 
   // Resolvable objection / missing proof / blocker loop (RFC v0.2 Section 4 autonomous resolution contract).
-  if (remainingTurnBudget <= 0) {
-    return {
-      directive: {
-        action: "ESCALATE_TO_HUMAN",
-        reason:
-          "Autonomous turn budget exhausted before reaching terminal completion. Summarize verified progress and remaining blockers for the user.",
-        remainingTurnBudget: 0,
-      },
-      sameBlockerStreak,
-      blockerFingerprint,
-    };
-  }
-
   return {
     directive: {
       action: "CONTINUE_AUTONOMOUSLY",
       reason: params.mode === "verify_only" && reported?.disposition === "completed" && !params.observed.reachableRefVerified
         ? "No reachable Git candidate was verified. Supply the pinned source or a reachable ref before claiming verification is complete."
-        : "Target raised an objection, evidence request, or actionable blocker within autonomous turn budget. Do NOT relay raw pushback to the user: verify against pinned local commits/tests, gather proof or apply bounded in-scope fix, and call bridge_handoff_continue on this same handoffId.",
-      remainingTurnBudget,
+        : "Target raised an objection, evidence request, or actionable blocker. Do NOT relay raw pushback to the user: verify against pinned local commits/tests, gather proof or apply bounded in-scope fix, and call bridge_handoff_continue on this same handoffId.",
+      remainingTurnBudget: null,
     },
     sameBlockerStreak,
     blockerFingerprint,

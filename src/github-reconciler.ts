@@ -91,7 +91,7 @@ export class GitHubReconciler {
     priorState: ReconciledPrState;
     priorUrl?: string;
     reportedPrUrl?: string;
-  }): Promise<{ prState: ReconciledPrState; prUrl?: string }> {
+  }): Promise<{ prState: ReconciledPrState; prUrl?: string; verificationError?: string }> {
     const uncertain = {
       prState: "uncertain_in_flight" as const,
       prUrl: params.priorUrl,
@@ -127,7 +127,7 @@ export class GitHubReconciler {
           return { prState: "open_verified", prUrl: url };
         }
       } catch {
-        // Fall through to uncertain_in_flight when PR lookup fails.
+        return { ...uncertain, verificationError: "GitHub could not read the candidate pull request." };
       }
       return uncertain;
     }
@@ -150,7 +150,7 @@ export class GitHubReconciler {
       ]);
       const parsed: unknown = JSON.parse(raw);
       if (!Array.isArray(parsed)) {
-        return uncertain;
+        return { ...uncertain, verificationError: "GitHub returned an invalid pull request list." };
       }
       let candidateUrl: string | undefined;
       for (const item of parsed) {
@@ -185,7 +185,7 @@ export class GitHubReconciler {
       return { prState: "none" };
     } catch {
       // Failure is not a fresh observation of either presence or absence.
-      return uncertain;
+      return { ...uncertain, verificationError: "GitHub could not list pull requests for the candidate branch." };
     }
   }
 
@@ -201,7 +201,7 @@ export class GitHubReconciler {
     url: string;
     expectedHeadSha: string;
     publishedTreeSha: string;
-  }): Promise<{ prState: ReconciledPrState; prUrl: string; headSha?: string; note: string }> {
+  }): Promise<{ prState: ReconciledPrState; prUrl: string; headSha?: string; note: string; verificationError?: string }> {
     const number = /\/pull\/(\d+)$/.exec(params.url)?.[1];
     const uncertain = (note: string, headSha?: string) =>
       ({ prState: "uncertain_in_flight" as const, prUrl: params.url, ...(headSha ? { headSha } : {}), note });
@@ -215,7 +215,8 @@ export class GitHubReconciler {
       if (rec?.url !== params.url || !head) return uncertain("GitHub did not confirm this pull request.");
       if (rec.state !== "OPEN") return uncertain(`The pull request is ${String(rec.state).toLowerCase()}.`, head);
     } catch {
-      return uncertain("The pull request lookup failed.");
+      const note = "The pull request lookup failed.";
+      return { ...uncertain(note), verificationError: note };
     }
     if (head === params.expectedHeadSha.toLowerCase()) {
       return { prState: "none", prUrl: params.url, headSha: head, note: "The pull request is still at its expected pre-publish head." };
@@ -229,7 +230,8 @@ export class GitHubReconciler {
       }
       return uncertain(`The pull request head moved to ${head}, whose tree is not the verified tree. Someone else may have updated it.`, head);
     } catch {
-      return uncertain(`The pull request head moved to ${head}, and its tree could not be read.`, head);
+      const note = `The pull request head moved to ${head}, and its tree could not be read.`;
+      return { ...uncertain(note, head), verificationError: note };
     }
   }
 

@@ -12,6 +12,10 @@ export interface GitVerifierOptions {
   fetchTimeoutMs?: number;
 }
 
+class GitCommandInterrupted extends BridgeError {
+  constructor(message: string) { super("GIT_VERIFICATION_FAILED", message); }
+}
+
 function isLocalPath(remote: string): boolean {
   if (/^(https?|ssh|git):\/\//i.test(remote) || /^[\w.-]+@[\w.-]+:/.test(remote)) {
     return false;
@@ -103,11 +107,24 @@ export class GitVerifier {
     return out.trim().toLowerCase();
   }
 
+  /** A sibling worktree shares branch refs and objects, so verify this worktree's HEAD as well. */
+  private async matchesWorktreeCandidate(worktree: string, ref: string, commitSha: string): Promise<boolean> {
+    if (!isLocalPath(worktree) || !/^[a-f0-9]{40}$/i.test(commitSha)) return false;
+    const sha = commitSha.toLowerCase();
+    const namedRef = ref === "HEAD" || ref.toLowerCase() === sha || ref.startsWith("refs/heads/")
+      ? ref : ref.startsWith("refs/") ? undefined : `refs/heads/${ref}`;
+    if (!namedRef) return false;
+    const revisions = await this.runGit(worktree, ["rev-parse", "--revs-only", "--end-of-options", "HEAD^{commit}", `${namedRef}^{commit}`], false);
+    const [head, candidate] = splitLines(revisions);
+    return head === sha && candidate === sha;
+  }
+
   async verifyCandidate(params: {
     remoteUrlOrPath: string;
     /** Fetch candidateRef from here instead, such as a fork. Base commits still come from remoteUrlOrPath. */
     candidateRemoteUrlOrPath?: string;
     localRepoPath?: string;
+    worktreeCandidate?: { path: string; commitSha: string; required: boolean };
     candidateRef: string;
     pinnedBaseCommitSha: string;
     pinnedSourceCommitSha?: string;
@@ -118,7 +135,6 @@ export class GitVerifier {
   }): Promise<ObservedResult> {
     const {
       remoteUrlOrPath,
-      candidateRemoteUrlOrPath = remoteUrlOrPath,
       localRepoPath,
       candidateRef,
       pinnedBaseCommitSha,
@@ -138,6 +154,15 @@ export class GitVerifier {
         verificationNotes: [`Refusing candidateRef "${candidateRef}": it is not a plain Git ref.`],
       };
     }
+    const local = params.worktreeCandidate;
+    const fromWorktree = local && await this.matchesWorktreeCandidate(local.path, candidateRef, local.commitSha);
+    if (local?.required && !fromWorktree) {
+      return { reachableRefVerified: false, candidateSource: "local_worktree", reconciledPrState: existingPrState, reconciledPrUrl: existingPrUrl,
+        verificationNotes: ["The candidate ref and HEAD in the selected worktree no longer match the reported commit."] };
+    }
+    const candidateRemoteUrlOrPath = fromWorktree ? local.path : params.candidateRemoteUrlOrPath ?? remoteUrlOrPath;
+    // Fetch the immutable object we just checked, even if another process moves the local branch.
+    const fetchRef = fromWorktree ? local.commitSha : candidateRef;
     const normalizedLocks = lockedPaths.map(normalizeLockedPath);
     const lockBaseSha = pinnedSourceCommitSha ?? pinnedBaseCommitSha;
     const mirrorDir = await this.ensureBareMirror(remoteUrlOrPath);
@@ -179,20 +204,22 @@ export class GitVerifier {
             ...bloblessArgs,
             "--",
             candidateRemoteUrlOrPath,
-            `${candidateRef}:${tempRef}`,
+            `${fetchRef}:${tempRef}`,
           ],
           remoteIsLocal,
         );
       } catch (err) {
         const from = candidateRemoteUrlOrPath === remoteUrlOrPath ? "" : ` from ${candidateRemoteUrlOrPath}`;
-        notes.push(
-          `Failed to fetch candidateRef "${candidateRef}"${from}: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        const detail = err instanceof Error ? err.message : String(err);
+        const failure = `Failed to fetch candidateRef "${candidateRef}"${from}: ${detail}`;
+        const missingRef = detail.split(/\r?\n/, 1)[0] === `Git command failed (fetch): fatal: couldn't find remote ref ${candidateRef}`;
+        notes.push(failure);
         return {
           reachableRefVerified: false,
           reconciledPrState: existingPrState,
           reconciledPrUrl: existingPrUrl,
           verificationNotes: notes,
+          verificationError: missingRef ? undefined : failure,
         };
       }
 
@@ -321,6 +348,7 @@ export class GitVerifier {
 
       return {
         reachableRefVerified: true,
+        ...(fromWorktree ? { candidateSource: "local_worktree" as const } : {}),
         observedHeadSha,
         observedTreeSha,
         baseIsAncestor,
@@ -376,7 +404,8 @@ export class GitVerifier {
     try {
       await this.runGit(mirrorDir, ["cat-file", "-e", `${sha}^{commit}`], false);
       return true;
-    } catch {
+    } catch (error) {
+      if (error instanceof GitCommandInterrupted) throw error;
       return false;
     }
   }
@@ -405,7 +434,8 @@ export class GitVerifier {
         ],
         localSource,
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof GitCommandInterrupted) throw error;
       // Some remotes disallow direct unadvertised SHA fetch; fallback to fetching default heads if needed.
       try {
         await this.runGit(
@@ -421,7 +451,8 @@ export class GitVerifier {
           ],
           localSource,
         );
-      } catch {
+      } catch (error) {
+        if (error instanceof GitCommandInterrupted) throw error;
         // Handled by caller via hasCommit check.
       }
     }
@@ -435,7 +466,8 @@ export class GitVerifier {
         false,
       );
       return true;
-    } catch {
+    } catch (error) {
+      if (error instanceof GitCommandInterrupted) throw error;
       return false;
     }
   }
@@ -490,6 +522,7 @@ export class GitVerifier {
         windowsHide: true,
         env: {
           ...process.env,
+          LC_ALL: "C",
           GIT_TERMINAL_PROMPT: "0",
           GIT_CONFIG_NOSYSTEM: "1",
           GIT_HTTP_LOW_SPEED_LIMIT: "1024",
@@ -503,8 +536,7 @@ export class GitVerifier {
         killProcessTree(child);
         postKillTimer = setTimeout(() => {
           finish(
-            new BridgeError(
-              "GIT_VERIFICATION_FAILED",
+            new GitCommandInterrupted(
               reason === "timeout"
                 ? `Git command timed out after ${timeoutMs}ms (${args[0]}).`
                 : `Git command exceeded maxBuffer (${args[0]}).`,
@@ -533,18 +565,18 @@ export class GitVerifier {
       });
 
       child.on("error", (err) => {
-        finish(new BridgeError("GIT_VERIFICATION_FAILED", `Git command failed (${args[0]}): ${err.message}`));
+        finish(new GitCommandInterrupted(`Git command failed (${args[0]}): ${err.message}`));
       });
 
       child.on("close", (code, signal) => {
         if (timedOut) {
           finish(
-            new BridgeError("GIT_VERIFICATION_FAILED", `Git command timed out after ${timeoutMs}ms (${args[0]}).`),
+            new GitCommandInterrupted(`Git command timed out after ${timeoutMs}ms (${args[0]}).`),
           );
           return;
         }
         if (overflowed) {
-          finish(new BridgeError("GIT_VERIFICATION_FAILED", `Git command exceeded maxBuffer (${args[0]}).`));
+          finish(new GitCommandInterrupted(`Git command exceeded maxBuffer (${args[0]}).`));
           return;
         }
         if (code !== 0) {

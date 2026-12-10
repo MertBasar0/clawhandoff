@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { evaluateOrchestratorDirective } from "./directive.js";
 import { BridgeError } from "./types.js";
 import type { ExistingSessionBinding } from "./claude-design-types.js";
 import type {
@@ -82,6 +83,9 @@ CREATE INDEX IF NOT EXISTS idx_turns_handoff_num ON handoff_turns(handoff_id, tu
 `;
 
 type RawRow = Record<string, unknown>;
+type StoredDirective = Omit<OrchestratorDirective, "remainingTurnBudget"> & {
+  remainingTurnBudget: number | null;
+};
 
 export class BridgeStore {
   private readonly db: DatabaseSync;
@@ -156,8 +160,8 @@ export class BridgeStore {
   }
 
   /** Synchronous-only commit section. Never run async work inside fn. */
-  withTransaction<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
+  withTransaction<T>(fn: () => T, mode: "read" | "write" = "write"): T {
+    this.db.exec(mode === "read" ? "BEGIN" : "BEGIN IMMEDIATE");
     try {
       const out = fn();
       this.db.exec("COMMIT");
@@ -252,7 +256,7 @@ export class BridgeStore {
           s.existingSession ? JSON.stringify(s.existingSession) : null,
           s.worktreeName ?? null,
           s.lifecycleStatus,
-          s.maxAutonomousTurns,
+          0, // Older SQLite schemas require an integer here. The bridge ignores this column.
           s.sameBlockerStreak,
           s.lastBlockerFingerprint ?? null,
           s.verifiedPublishHeadSha ?? null,
@@ -333,7 +337,7 @@ export class BridgeStore {
             `SELECT * FROM handoff_turns WHERE handoff_id = ? AND kind = 'authorize_publish'
              ORDER BY turn_number DESC LIMIT 1`,
           ).get(params.handoffId) as RawRow | undefined;
-          const previous = prior && this.mapTurn(prior);
+          const previous = prior && this.mapTurn(prior, false);
           const reported = previous?.reported;
           // A stale PR head alone cannot rule out queued work. The caller must confirm the
           // pre-admission tool error and identify the same rejected turn recorded by the bridge.
@@ -453,7 +457,7 @@ export class BridgeStore {
       const changed = this.db.prepare(
         `UPDATE handoff_turns SET dispatch_state = 'prepared'
          WHERE turn_id = ? AND handoff_id = ? AND dispatch_state = 'uncertain' AND run_id IS NULL AND error_text IS NULL
-           AND browser_resend_claimed = 0`,
+           AND raw_reply_text IS NULL AND browser_resend_claimed = 0`,
       ).run(turnId, handoffId).changes;
       if (changed) {
         this.db.prepare("UPDATE handoff_sessions SET lifecycle_status = 'running' WHERE handoff_id = ? AND lifecycle_status = 'uncertain'")
@@ -474,7 +478,8 @@ export class BridgeStore {
   }): void {
     this.withTransaction(() => {
       const current = this.getLatestTurn(params.handoffId);
-      if (current?.turnId !== params.turnId || (current.dispatchState !== "uncertain" && current.dispatchState !== "dispatch_pending")) return;
+      if (current?.turnId !== params.turnId || current.rawReplyText ||
+          (current.dispatchState !== "uncertain" && current.dispatchState !== "dispatch_pending")) return;
       this.db
         .prepare(
           `UPDATE handoff_sessions
@@ -516,7 +521,7 @@ export class BridgeStore {
   }): void {
     this.withTransaction(() => {
       const current = this.getLatestTurn(params.handoffId);
-      if (current?.turnId !== params.turnId || current.dispatchState === "settled" ||
+      if (current?.turnId !== params.turnId || current.rawReplyText || current.dispatchState === "settled" ||
           current.dispatchState === "failed" || current.dispatchState === "aborted") return;
       this.db
         .prepare(
@@ -556,7 +561,9 @@ export class BridgeStore {
   }): void {
     this.withTransaction(() => {
       const current = this.getLatestTurn(params.handoffId);
-      if (current?.turnId !== params.turnId) return;
+      if (current?.turnId !== params.turnId || current.rawReplyText !== undefined ||
+          current.dispatchState === "settled" || current.dispatchState === "failed" ||
+          current.dispatchState === "aborted") return;
       this.db
         .prepare(
           `UPDATE handoff_turns
@@ -577,6 +584,19 @@ export class BridgeStore {
         .prepare("UPDATE handoff_sessions SET updated_at = ? WHERE handoff_id = ?")
         .run(params.now, params.handoffId);
     });
+  }
+
+  /** The first terminal reply belongs to this turn, even if verification or the process fails. */
+  checkpointReply(turn: TurnRecord, rawReply: string, reported: ReportedResult, now: string): void {
+    this.db.prepare(`UPDATE handoff_turns SET raw_reply_text = ?, reported_json = ?, error_text = NULL, updated_at = ?
+      WHERE turn_id = ? AND handoff_id = ? AND dispatch_state IN ('dispatched', 'uncertain')
+      AND raw_reply_text IS NULL`).run(rawReply, JSON.stringify(reported), now, turn.turnId, turn.handoffId);
+  }
+
+  recordVerificationError(turn: TurnRecord, message: string): void {
+    this.db.prepare(`UPDATE handoff_turns SET error_text = ?, updated_at = ?
+      WHERE turn_id = ? AND handoff_id = ? AND dispatch_state IN ('dispatched', 'uncertain')
+      AND raw_reply_text IS NOT NULL`).run(message, new Date().toISOString(), turn.turnId, turn.handoffId);
   }
 
   settleTurn(params: {
@@ -604,6 +624,7 @@ export class BridgeStore {
           current.dispatchState === "uncertain" ||
           (params.allowPrepared === true && current.dispatchState === "prepared"));
       if (!canSettle) return;
+      if (current.rawReplyText && params.dispatchState === "failed") return;
       this.db
         .prepare(
           `UPDATE handoff_sessions
@@ -708,11 +729,12 @@ export class BridgeStore {
     );
   }
 
-  markAborted(handoffId: string, turnId: string, reason: string, now: string, expectedState: DispatchState = "dispatched"): boolean {
+  markAborted(handoffId: string, turnId: string, reason: string, now: string, expectedState: DispatchState = "dispatched", allowSavedReply = false): boolean {
     return this.withTransaction(() => {
       const changed = this.db.prepare(
-        "UPDATE handoff_turns SET dispatch_state = 'aborted', error_text = ?, updated_at = ? WHERE turn_id = ? AND dispatch_state = ?",
-      ).run(reason, now, turnId, expectedState).changes;
+        `UPDATE handoff_turns SET dispatch_state = 'aborted', error_text = ?, updated_at = ?
+         WHERE turn_id = ? AND handoff_id = ? AND dispatch_state = ? AND (raw_reply_text IS NULL OR ? = 1)`,
+      ).run(reason, now, turnId, handoffId, expectedState, Number(allowSavedReply)).changes;
       if (changed) {
         this.db.prepare("UPDATE handoff_sessions SET lifecycle_status = 'aborted', updated_at = ? WHERE handoff_id = ?")
           .run(now, handoffId);
@@ -730,7 +752,7 @@ export class BridgeStore {
          LIMIT 1`,
       )
       .get(handoffId) as RawRow | undefined;
-    return row ? this.mapTurn(row) : undefined;
+    return row ? this.mapTurn(row, true) : undefined;
   }
 
   listTurns(handoffId: string): TurnRecord[] {
@@ -741,7 +763,7 @@ export class BridgeStore {
          ORDER BY turn_number ASC`,
       )
       .all(handoffId) as RawRow[];
-    return rows.map((r) => this.mapTurn(r));
+    return rows.map((row, index) => this.mapTurn(row, index === rows.length - 1));
   }
 
   getPublicationLedger(handoffId: string): {
@@ -811,7 +833,7 @@ export class BridgeStore {
           : undefined,
       worktreeName: typeof row.worktree_name === "string" ? row.worktree_name : undefined,
       lifecycleStatus: row.lifecycle_status as LifecycleStatus,
-      maxAutonomousTurns: Number(row.max_autonomous_turns),
+      maxAutonomousTurns: null,
       sameBlockerStreak: Number(row.same_blocker_streak),
       lastBlockerFingerprint:
         typeof row.last_blocker_fingerprint === "string"
@@ -826,8 +848,11 @@ export class BridgeStore {
     };
   }
 
-  private mapTurn(row: RawRow): TurnRecord {
-    return {
+  private mapTurn(row: RawRow, isLatest: boolean): TurnRecord {
+    const saved = typeof row.directive_json === "string"
+      ? JSON.parse(row.directive_json) as StoredDirective
+      : undefined;
+    const turn: TurnRecord = {
       turnId: String(row.turn_id),
       handoffId: String(row.handoff_id),
       turnNumber: Number(row.turn_number),
@@ -847,13 +872,30 @@ export class BridgeStore {
         typeof row.observed_json === "string"
           ? (JSON.parse(row.observed_json) as ObservedResult)
           : undefined,
-      directive:
-        typeof row.directive_json === "string"
-          ? (JSON.parse(row.directive_json) as OrchestratorDirective)
-          : undefined,
+      directive: saved && { ...saved, remainingTurnBudget: null },
       errorText: typeof row.error_text === "string" ? row.error_text : undefined,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
+    if (isLatest && saved?.remainingTurnBudget === 0 && saved.action === "ESCALATE_TO_HUMAN" &&
+        turn.dispatchState === "settled" && turn.observed) {
+      const session = this.getSession(turn.handoffId);
+      if (session) {
+        // Older releases could escalate solely because the counter reached zero.
+        // Replay the saved observations without counting this same reply a second time.
+        turn.directive = evaluateOrchestratorDirective({
+          lifecycleStatus: session.lifecycleStatus,
+          mode: session.mode,
+          publisherOwner: session.publisherOwner,
+          publicationAttempted: this.getPublicationLedger(turn.handoffId).attempted,
+          priorSameBlockerStreak: Math.max(0, session.sameBlockerStreak - 1),
+          priorBlockerFingerprint: session.lastBlockerFingerprint,
+          evidenceSourceRefs: session.envelope.priorEvidence.map((item) => item.sourceRef),
+          reported: turn.reported,
+          observed: turn.observed,
+        }).directive;
+      }
+    }
+    return turn;
   }
 }

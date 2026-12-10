@@ -241,10 +241,6 @@ export const StartExistingHandoffInputSchema = z
     message: "Provide either designTask or envelope (not both).",
   });
 
-export const InspectHandoffInputSchema = z.object({
-  handoffId: safeText(1, 128),
-});
-
 export const StartHandoffInputSchema = z.object({
   targetId: z.string().min(1).max(64),
   envelope: HandoffEnvelopeV2Schema,
@@ -253,13 +249,18 @@ export const StartHandoffInputSchema = z.object({
     .regex(/^[a-zA-Z0-9._-]{2,64}$/)
     .optional(),
   waitBudgetMs: WaitBudgetMsSchema.optional(),
-  maxAutonomousTurns: z.number().int().min(1).max(15).optional(),
+  maxAutonomousTurns: z.number().int().nonnegative().nullable().optional()
+    .describe("Deprecated compatibility input. Handoffs have no turn limit."),
 });
 
 export const AttachHandoffInputSchema = z.object({
   handoffId: z.string().min(1).max(128),
+  expectedTurnId: safeText(1, 128).optional(),
   waitBudgetMs: WaitBudgetMsSchema.optional(),
 });
+
+export const InspectHandoffInputSchema = AttachHandoffInputSchema.pick({ handoffId: true, expectedTurnId: true });
+export const RetryVerificationInputSchema = InspectHandoffInputSchema.pick({ handoffId: true }).extend({ turnId: safeText(1, 128) });
 
 export const ContinueHandoffInputSchema = z.object({
   handoffId: safeText(1, 128),
@@ -293,11 +294,13 @@ export const VerifyGitInputSchema = z.object({
 
 export const ReconcileHandoffInputSchema = z.object({
   handoffId: z.string().min(1).max(128),
+  expectedTurnId: safeText(1, 128).optional(),
   reason: z.string().min(10).max(500),
 });
 
 export const AbortHandoffInputSchema = z.object({
   localOnly: z.boolean().optional(),
   handoffId: z.string().min(1).max(128),
+  expectedTurnId: safeText(1, 128).optional(),
   reason: z.string().min(1).max(500).optional(),
 });

@@ -131,7 +131,10 @@ const A2ATargetSchema = z
     transport: z.literal("a2a"),
     targetId: z.string().min(1),
     url: z.string().url(),
-    agentCardPath: z.string().min(1).optional(),
+    agentCardPath: z
+      .string()
+      .regex(/^\/?(?!\/)(?!.*:\/\/)[^?#\\\s]+$/, "Use a clean relative Agent Card path without scheme, query, or fragment.")
+      .optional(),
     protocolVersion: z.enum(["auto", "1.0", "0.3"]).optional(),
     authTokenEnvVar: z.string().min(1).optional(),
     authHeaderName: z.string().min(1).optional(),
@@ -218,9 +221,13 @@ const BridgeTargetSchema: z.ZodType<BridgeTargetConfig, z.ZodTypeDef, unknown> =
 const BridgeConfigFileSchema = z.object({
   dataDir: z.string().min(1).optional(),
   ghCliPath: z.string().min(1).optional(),
+  git: z.object({
+    commandTimeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
+    fetchTimeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
+  }).strict().optional(),
   defaultPublisherOwner: PublisherOwnerConfigSchema.optional(),
   defaultWaitBudgetMs: z.number().int().min(0).max(120_000).optional(),
-  defaultMaxAutonomousTurns: z.number().int().min(1).max(15).optional(),
+  defaultMaxAutonomousTurns: z.number().int().nonnegative().nullable().optional(),
   targets: z.record(z.string(), BridgeTargetSchema),
 });
 
@@ -262,9 +269,9 @@ export function loadBridgeConfig(explicitConfigPath?: string): BridgeConfig {
       configFilePath: realpathSync(configPath),
       dataDir: parsed.data.dataDir ?? defaultDataDir,
       ghCliPath: parsed.data.ghCliPath ?? process.env.CLAWHANDOFF_GH_CLI,
+      git: parsed.data.git,
       defaultPublisherOwner: parsed.data.defaultPublisherOwner ?? envPublisherOwner ?? "remote_gated",
       defaultWaitBudgetMs: parsed.data.defaultWaitBudgetMs,
-      defaultMaxAutonomousTurns: parsed.data.defaultMaxAutonomousTurns,
       targets: parsed.data.targets,
     };
   }

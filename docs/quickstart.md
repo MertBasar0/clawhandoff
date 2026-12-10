@@ -112,7 +112,7 @@ The bridge returns the next action in `orchestratorDirective.action`.
 | `POLL_ATTACH` | Call `bridge_handoff_attach` with the same `handoffId`. The remote work continues if the wait times out. |
 | `CONTINUE_AUTONOMOUSLY` | Read Robo's objection in `reported.blockers`. Check it against the pinned commit and available evidence. Run an authorized test if needed, then send the result with `bridge_handoff_continue`. |
 | `COMPLETE` | Check the evidence against the acceptance criteria before reporting the outcome. `reported` records Robo's claims. `observed` records what the bridge could independently verify from Git and the pull request. |
-| `ESCALATE_TO_HUMAN` | Check the reason, such as uncertain delivery, missing permission, or an exhausted turn budget. If delivery is uncertain, compare the saved turn with the chat history first. |
+| `ESCALATE_TO_HUMAN` | Check the reason, such as uncertain delivery, missing permission, or a repeated blocker without new evidence. If delivery is uncertain, compare the saved turn with the chat history first. |
 
 If Robo asks what prevents an earlier success report from completing this turn, inspect both the turn marker check and the result parser at the pinned commit.
 

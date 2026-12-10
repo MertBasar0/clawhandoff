@@ -613,6 +613,12 @@ test("Scenario 3: Concurrent identical calls, conflict rejection, disconnect aft
       assert.equal(attached.observed.claudeDesign?.milestones.senderAccepted.recoveredFromTranscript, true);
       assert.equal(attached.observed.claudeDesign?.milestones.turnClosed.observed, true);
       assert.equal(attached.observed.claudeDesign?.milestones.designStarted.observed, true);
+      assert.equal(attached.orchestratorDirective.remainingTurnBudget, null);
+      await assert.rejects(
+        svc2.continueHandoff({ handoffId, intent: "counter_evidence_or_followup", message: "Try another turn" }),
+        { code: "INVALID_CONTRACT_CONFLICT" },
+      );
+      assert.equal(svc2.inspectHandoff({ handoffId, expectedTurnId: attached.turnId }).turnId, attached.turnId);
       assert.equal(lab.readFakeState().sends.length, 1);
     } finally {
       await svc2.close();

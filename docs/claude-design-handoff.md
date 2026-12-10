@@ -104,6 +104,8 @@ Inline flags on `claude-design-send` also accept `--criterion <text>`, `--output
 
 ## Idempotency & Contract Equality
 
+Each existing-chat design handoff tracks one native Claude turn. Use `bridge_handoff_attach` to observe that turn after a disconnect. To send a follow-up design brief to the same chat, start a new handoff with a new `requestId`.
+
 Repeating `requestId` (either concurrently in-flight or after reopening SQLite from another process) is idempotent **only** when every field shaping the dispatched prompt and task contract matches identically: target, chat binding, `workspaceRoot`, `taskTitle`, `brief`, every file's canonical path + `kind` + `label`, `acceptanceCriteria`, `outputFiles`, and `outputDirectories`. Any mismatch throws `INVALID_CONTRACT_CONFLICT` without sending a second message. Legacy persisted records that lack complete prompt-contract fields cannot be matched by new `startExistingHandoff` calls and remain inspectable/trackable directly via `bridge_handoff_attach({ handoffId })`.
 
 ## Observed Milestones & Diagnostics

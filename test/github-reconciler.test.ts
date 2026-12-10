@@ -100,6 +100,7 @@ test("PR reconciliation verifies the exact open head and preserves uncertain pub
           reportedPrUrl: c.reportedPrUrl,
         });
         assert.equal(result.prState, c.expected);
+        if (c.fail) assert.match(result.verificationError ?? "", /GitHub could not/);
         if (c.expected === "open_verified") {
           assert.equal(result.prUrl, priorUrl);
         }

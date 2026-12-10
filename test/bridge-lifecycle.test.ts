@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { BridgeService } from "../src/bridge-service.js";
 import { BridgeError, type BridgeConfig, type HandoffEnvelopeV2 } from "../src/types.js";
@@ -494,7 +495,7 @@ test("Two-Step remote_gated Single-Publisher Gate blocks lockedPaths violations 
   }
 });
 
-test("New evidence advances the loop across restart; repeated evidence stagnates and the turn budget is enforced", async () => {
+test("New evidence can advance any turn after restart; repeated evidence still escalates", async () => {
   const fixture = createTempGitFixture();
   const dataDir = mkdtempSync(join(tmpdir(), "clawhandoff-loop-"));
   const stateFile = join(dataDir, "fake-gateway-state.json");
@@ -516,6 +517,7 @@ test("New evidence advances the loop across restart; repeated evidence stagnates
       stateFile,
       JSON.stringify({
         queuedTurnReplies: [
+          { pollsBeforeComplete: 0, replyText: repeatedBlockerReply },
           { pollsBeforeComplete: 0, replyText: repeatedBlockerReply },
           { pollsBeforeComplete: 0, replyText: repeatedBlockerReply },
           { pollsBeforeComplete: 0, replyText: repeatedBlockerReply },
@@ -559,7 +561,7 @@ test("New evidence advances the loop across restart; repeated evidence stagnates
       // Turn 1: Remote asks for Windows smoke log -> CONTINUE_AUTONOMOUSLY!
       const t1 = await service.startHandoff({
         targetId: "robo",
-        maxAutonomousTurns: 3,
+        maxAutonomousTurns: 1,
         envelope: {
           schemaVersion: "0.2",
           requestId: "req-stagnation",
@@ -588,6 +590,7 @@ test("New evidence advances the loop across restart; repeated evidence stagnates
       });
 
       assert.equal(t1.orchestratorDirective.action, "CONTINUE_AUTONOMOUSLY");
+      assert.equal(t1.orchestratorDirective.remainingTurnBudget, null);
       const rechecked = await service.verifyGit({ handoffId: t1.handoffId, candidateRef: "refs/heads/main" });
       assert.equal(rechecked.orchestratorDirective.action, "CONTINUE_AUTONOMOUSLY");
 
@@ -602,7 +605,26 @@ test("New evidence advances the loop across restart; repeated evidence stagnates
 
       assert.equal(t2.orchestratorDirective.action, "CONTINUE_AUTONOMOUSLY");
       service.close();
+      // Simulate reopening a pre-upgrade session that stopped at its stored ceiling.
+      const legacyDb = new DatabaseSync(join(dataDir, "bridge-state.sqlite"));
+      try {
+        legacyDb.prepare("UPDATE handoff_sessions SET max_autonomous_turns = 15 WHERE handoff_id = ?").run(t1.handoffId);
+        legacyDb.prepare("UPDATE handoff_turns SET turn_number = 15, directive_json = ? WHERE turn_id = ?").run(
+          JSON.stringify({ action: "ESCALATE_TO_HUMAN", reason: "Autonomous turn budget exhausted before reaching terminal completion.", remainingTurnBudget: 0 }),
+          t2.turnId,
+        );
+      } finally {
+        legacyDb.close();
+      }
       service = new BridgeService(makeConfig(dataDir));
+      const inspected = service.inspectHandoff({ handoffId: t1.handoffId });
+      assert.equal(inspected.turnNumber, 15);
+      assert.equal(inspected.orchestratorDirective.action, "CONTINUE_AUTONOMOUSLY");
+      assert.equal(inspected.orchestratorDirective.remainingTurnBudget, null);
+      const attached = await service.attachHandoff({ handoffId: t1.handoffId });
+      assert.deepEqual(attached.orchestratorDirective, inspected.orchestratorDirective);
+      const retried = await service.retryVerification({ handoffId: t1.handoffId, turnId: t2.turnId });
+      assert.deepEqual(retried.orchestratorDirective, inspected.orchestratorDirective);
       const t3 = await service.continueHandoff({
         handoffId: t1.handoffId,
         intent: "counter_evidence_or_followup",
@@ -611,10 +633,15 @@ test("New evidence advances the loop across restart; repeated evidence stagnates
       });
       assert.equal(t3.orchestratorDirective.action, "ESCALATE_TO_HUMAN");
       assert.match(t3.orchestratorDirective.reason, /Stagnation detected/i);
-      await assert.rejects(service.continueHandoff({
+      assert.equal(t3.turnNumber, 16);
+      const t4 = await service.continueHandoff({
         handoffId: t1.handoffId, intent: "counter_evidence_or_followup",
-        message: "This exceeds the three-turn budget.",
-      }), (err: unknown) => err instanceof BridgeError && /turn budget/i.test(err.message));
+        message: "Attached the second Windows smoke receipt.",
+        evidenceRefs: [{ claim: "Installer exited 0", sourceRef: `${baseSha}:installer-smoke.log` }],
+      });
+      assert.equal(t4.turnNumber, 17);
+      assert.equal(t4.orchestratorDirective.action, "CONTINUE_AUTONOMOUSLY");
+      assert.equal(t4.orchestratorDirective.remainingTurnBudget, null);
 
     } finally {
       service.close();

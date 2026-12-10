@@ -173,7 +173,7 @@ export class CodexAppServerClient {
       clientInfo: {
         name: "clawhandoff",
         title: "ClawHandoff Bridge",
-        version: "0.2.0",
+        version: "0.2.1",
       },
       capabilities: {
         optOutNotificationMethods: [

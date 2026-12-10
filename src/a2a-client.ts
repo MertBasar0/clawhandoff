@@ -200,16 +200,72 @@ function parseSendResult(result: unknown): A2ATurnObservation {
 export class A2AClient {
   private readonly target: A2ATargetConfig;
   private readonly baseUrl: string;
+  private readonly approvedUrl: URL;
   private readonly timeoutMs: number;
   private cachedCard?: ResolvedAgentCard;
 
   constructor(target: A2ATargetConfig) {
     this.target = target;
     this.baseUrl = normalizeA2ABaseUrl(target.url);
+    this.approvedUrl = new URL(this.baseUrl);
     this.timeoutMs = target.rpcTimeoutMs ?? 30_000;
   }
 
-  private buildHeaders(protocolVersion?: "1.0" | "0.3", includeJsonContentType = false): Record<string, string> {
+  /**
+   * Bind every discovered Agent Card or RPC URL strictly to the operator-configured target origin.
+   * Blocks cross-origin SSRF, HTTPS-to-HTTP downgrade, unsupported schemes, inline credentials, and fragments.
+   */
+  private resolveApprovedEndpointUrl(rawUrl: string, source: string): URL {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl, `${this.baseUrl}/`);
+    } catch {
+      throw new BridgeError("CONTRACT_VIOLATION", `A2A ${source} URL "${rawUrl}" is not a valid URL.`);
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new BridgeError(
+        "CONTRACT_VIOLATION",
+        `Refusing A2A ${source} URL with unsupported scheme "${parsed.protocol}".`,
+      );
+    }
+    if (parsed.username || parsed.password) {
+      throw new BridgeError(
+        "CONTRACT_VIOLATION",
+        `Refusing A2A ${source} URL containing embedded credentials.`,
+      );
+    }
+    if (parsed.hash) {
+      throw new BridgeError(
+        "CONTRACT_VIOLATION",
+        `Refusing A2A ${source} URL containing a fragment.`,
+      );
+    }
+    if (this.approvedUrl.protocol === "https:" && parsed.protocol !== "https:") {
+      throw new BridgeError(
+        "CONTRACT_VIOLATION",
+        `Refusing A2A ${source} URL "${parsed.origin}": HTTPS-to-HTTP downgrade from configured target "${this.approvedUrl.origin}" is blocked.`,
+      );
+    }
+    if (parsed.origin !== this.approvedUrl.origin) {
+      throw new BridgeError(
+        "CONTRACT_VIOLATION",
+        `Refusing cross-origin A2A ${source} URL "${parsed.origin}": discovered endpoints must match configured target origin "${this.approvedUrl.origin}".`,
+      );
+    }
+    return parsed;
+  }
+
+  private buildHeaders(
+    endpointUrl: URL,
+    protocolVersion?: "1.0" | "0.3",
+    includeJsonContentType = false,
+  ): Record<string, string> {
+    if (endpointUrl.origin !== this.approvedUrl.origin || endpointUrl.protocol !== this.approvedUrl.protocol) {
+      throw new BridgeError(
+        "CONTRACT_VIOLATION",
+        `Refusing to send A2A credentials to unapproved origin "${endpointUrl.origin}".`,
+      );
+    }
     const headers: Record<string, string> = {
       Accept: "application/json",
       ...(this.target.headers ?? {}),
@@ -238,14 +294,36 @@ export class A2AClient {
     return headers;
   }
 
+  private async fetchApproved(
+    rawUrl: string,
+    source: string,
+    init: { method: "GET" | "POST"; protocolVersion?: "1.0" | "0.3"; body?: string },
+  ): Promise<{ url: string; response: Response }> {
+    const approvedEndpoint = this.resolveApprovedEndpointUrl(rawUrl, source);
+    const headers = this.buildHeaders(approvedEndpoint, init.protocolVersion, init.body !== undefined);
+    const url = approvedEndpoint.toString();
+    const response = await fetch(url, {
+      method: init.method,
+      headers,
+      ...(init.body !== undefined ? { body: init.body } : {}),
+      redirect: "manual",
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (response.status >= 300 && response.status < 400) {
+      throw new BridgeError(
+        "CONTRACT_VIOLATION",
+        `A2A ${source} "${url}" returned HTTP ${response.status} redirect; automatic redirects are disabled to prevent credential disclosure.`,
+      );
+    }
+    return { url, response };
+  }
+
   async discoverAgentCard(forceRefresh = false): Promise<ResolvedAgentCard> {
     if (this.cachedCard && !forceRefresh) {
       return this.cachedCard;
     }
 
-    const parsedBase = new URL(this.baseUrl);
-    const origin = parsedBase.origin;
-    const basePrefix = parsedBase.pathname === "/" ? "" : parsedBase.pathname;
+    const basePrefix = this.approvedUrl.pathname === "/" ? "" : this.approvedUrl.pathname;
     const candidatePaths = this.target.agentCardPath
       ? [this.target.agentCardPath]
       : [
@@ -254,20 +332,17 @@ export class A2AClient {
           ...(basePrefix ? ["/.well-known/agent-card.json", "/.well-known/agent.json"] : []),
         ];
 
-    const headers = this.buildHeaders(undefined, false);
     let lastStatus: number | undefined;
     let lastError: string | undefined;
 
     for (const relPath of candidatePaths) {
-      const cardUrl = new URL(relPath.startsWith("/") ? relPath : `/${relPath}`, `${origin}/`).toString();
+      const normalizedPath = relPath.startsWith("/") ? relPath : `/${relPath}`;
+      let cardUrl: string;
       let response: Response;
       try {
-        response = await fetch(cardUrl, {
-          method: "GET",
-          headers,
-          signal: AbortSignal.timeout(this.timeoutMs),
-        });
+        ({ url: cardUrl, response } = await this.fetchApproved(normalizedPath, "Agent Card", { method: "GET" }));
       } catch (err) {
+        if (err instanceof BridgeError) throw err;
         lastError = err instanceof Error ? err.message : String(err);
         continue;
       }
@@ -346,7 +421,7 @@ export class A2AClient {
           name,
           version,
           protocolVersion: resolvedProto,
-          rpcUrl: new URL(ifaceUrl, `${this.baseUrl}/`).toString(),
+          rpcUrl: this.resolveApprovedEndpointUrl(ifaceUrl, "RPC endpoint").toString(),
           streaming,
         };
       }
@@ -378,7 +453,7 @@ export class A2AClient {
       name,
       version,
       protocolVersion: resolvedProto,
-      rpcUrl: new URL(rpcUrl, `${this.baseUrl}/`).toString(),
+      rpcUrl: this.resolveApprovedEndpointUrl(rpcUrl, "RPC endpoint").toString(),
       streaming,
     };
   }
@@ -388,21 +463,21 @@ export class A2AClient {
     method: string,
     params: Record<string, unknown>,
   ): Promise<{ result?: unknown; error?: { code?: number; message: string } }> {
-    const headers = this.buildHeaders(card.protocolVersion, true);
+    const body = JSON.stringify({
+      jsonrpc: "2.0",
+      id: randomUUID(),
+      method,
+      params,
+    });
     let response: Response;
     try {
-      response = await fetch(card.rpcUrl, {
+      ({ response } = await this.fetchApproved(card.rpcUrl, "RPC endpoint", {
         method: "POST",
-        headers,
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: randomUUID(),
-          method,
-          params,
-        }),
-        signal: AbortSignal.timeout(this.timeoutMs),
-      });
+        protocolVersion: card.protocolVersion,
+        body,
+      }));
     } catch (err) {
+      if (err instanceof BridgeError) throw err;
       throw new BridgeError(
         "TARGET_UNAVAILABLE",
         `A2A JSON-RPC call "${method}" to "${card.rpcUrl}" failed: ${err instanceof Error ? err.message : String(err)}`,

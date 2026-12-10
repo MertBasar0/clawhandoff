@@ -5,13 +5,14 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { HandoffResultEnvelopeV2 } from "../src/types.js";
 import { createTempGitFixture } from "./helpers/git-fixture.js";
 
 const CLI_ENTRYPOINT = resolve(process.cwd(), "dist/cli.js");
 const FAKE_OPENCLAW_CLI = resolve(process.cwd(), "test/helpers/fake-openclaw-cli.mjs");
 const FAKE_GH_CLI = resolve(process.cwd(), "test/helpers/fake-gh-cli.mjs");
 
-test("MCP Stdio E2E: exposes all 7 tools and autonomous-handoff prompt cleanly over JSON-RPC stdio", async () => {
+test("MCP Stdio E2E: exposes handoff tools and autonomous-handoff prompt over JSON-RPC stdio", async () => {
   const fixture = createTempGitFixture();
   const dataDir = mkdtempSync(join(tmpdir(), "clawhandoff-e2e-"));
   const stateFile = join(dataDir, "fake-gateway-state.json");
@@ -47,6 +48,7 @@ test("MCP Stdio E2E: exposes all 7 tools and autonomous-handoff prompt cleanly o
       configFile,
       JSON.stringify({
         dataDir,
+        defaultMaxAutonomousTurns: 32,
         ghCliPath: FAKE_GH_CLI,
         targets: {
           robo: {
@@ -90,6 +92,7 @@ test("MCP Stdio E2E: exposes all 7 tools and autonomous-handoff prompt cleanly o
         "bridge_handoff_start",
         "bridge_handoff_start_existing",
         "bridge_preflight",
+        "bridge_retry_verification",
         "bridge_session_read",
         "bridge_sessions_list",
         "bridge_verify_git",
@@ -129,6 +132,7 @@ test("MCP Stdio E2E: exposes all 7 tools and autonomous-handoff prompt cleanly o
         arguments: {
           targetId: "robo",
           waitBudgetMs: 0,
+          maxAutonomousTurns: null,
           envelope: {
             schemaVersion: "0.2",
             requestId: "req-mcp-e2e-1",
@@ -152,8 +156,9 @@ test("MCP Stdio E2E: exposes all 7 tools and autonomous-handoff prompt cleanly o
       });
       const startJson = JSON.parse(
         (startRes.content as Array<{ type: string; text: string }>)[0]!.text,
-      ) as { handoffId: string; lifecycleStatus: string };
+      ) as HandoffResultEnvelopeV2;
       assert.equal(startJson.lifecycleStatus, "running");
+      assert.equal(startJson.orchestratorDirective.remainingTurnBudget, null);
 
       const abortRes = await client.callTool({
         name: "bridge_handoff_abort",
@@ -164,8 +169,9 @@ test("MCP Stdio E2E: exposes all 7 tools and autonomous-handoff prompt cleanly o
       });
       const abortJson = JSON.parse(
         (abortRes.content as Array<{ type: string; text: string }>)[0]!.text,
-      ) as { lifecycleStatus: string };
+      ) as HandoffResultEnvelopeV2;
       assert.equal(abortJson.lifecycleStatus, "aborted");
+      assert.equal(abortJson.orchestratorDirective.remainingTurnBudget, null);
     } finally {
       await client.close();
     }

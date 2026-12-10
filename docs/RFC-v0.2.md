@@ -100,7 +100,7 @@ Before the first task, give the local assistant the [autonomous handoff instruct
 | A locked path changed or the candidate's Git tree differs from the expected tree. | Stop publication and report the difference. If authorized to fix it, prepare a compliant candidate from the pinned source commit. A later revert leaves the intermediate violation in the history. |
 | The task needs sign-in, further permission, or a user decision about scope. | Identify the blocked action and the information or permission that would unblock it. If delivery is uncertain, reconcile it using the same session. |
 
-The bridge stores the submitted `sourceRef` values. Rephrasing a claim while reusing the same reference does not count as new evidence. The local assistant verifies the content of that evidence. If the same blocker persists for two consecutive turns with neither a new commit nor a different evidence reference, or if the turn budget runs out, the bridge asks for human intervention. The default `maxAutonomousTurns` is 5, including the initial turn. On `COMPLETE`, the local assistant checks the user's acceptance criteria and reports the outcome.
+The bridge stores the submitted `sourceRef` values. Rephrasing a claim while reusing the same reference does not count as new evidence. The local assistant verifies the content of that evidence. If the same blocker persists for two consecutive turns with neither a new commit nor a different evidence reference, the bridge asks for human intervention. Turn numbers start at 1 and increase with each follow-up. Existing and new handoffs can continue without a numeric turn limit. On `COMPLETE`, the local assistant checks the user's acceptance criteria and reports the outcome.
 
 ## 5. Request and result envelopes
 
@@ -206,7 +206,7 @@ export interface HandoffResultEnvelopeV2 {
       | "COMPLETE"                  // The local agent presents evidence of acceptance.
       | "ESCALATE_TO_HUMAN";        // Decision exceeds authority, uncertainty persists, or progress has stalled.
     reason: string;
-    remainingTurnBudget: number;
+    remainingTurnBudget: null;
   };
 }
 ```

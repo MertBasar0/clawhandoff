@@ -10,6 +10,7 @@ import {
   PreflightInputSchema,
   ReadSessionInputSchema,
   ReconcileHandoffInputSchema,
+  RetryVerificationInputSchema,
   StartExistingHandoffInputSchema,
   StartHandoffInputSchema,
   VerifyGitInputSchema,
@@ -68,7 +69,7 @@ function formatToolError(err: unknown) {
 export function createBridgeMcpServer(service: BridgeService): McpServer {
   const server = new McpServer({
     name: "clawhandoff",
-    version: "0.2.0",
+    version: "0.2.1",
   });
 
   server.registerPrompt(
@@ -211,24 +212,6 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
   );
 
   server.registerTool(
-    "bridge_handoff_inspect",
-    {
-      title: "Read Stored Handoff State",
-      description:
-        "Reads the latest stored handoff turn, observed milestones, and diagnostics from local SQLite without polling or sending.",
-      annotations: { readOnlyHint: true },
-      inputSchema: InspectHandoffInputSchema.shape,
-    },
-    async (args) => {
-      try {
-        return formatToolSuccess(service.inspectHandoff(args));
-      } catch (err) {
-        return formatToolError(err);
-      }
-    },
-  );
-
-  server.registerTool(
     "bridge_handoff_attach",
     {
       title: "Attach & Reconcile Handoff",
@@ -242,6 +225,33 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
       } catch (err) {
         return formatToolError(err);
       }
+    },
+  );
+
+  server.registerTool(
+    "bridge_handoff_inspect",
+    {
+      title: "Read Stored Handoff Turn",
+      description: "Reads the current turn, exact saved reply, verification status, milestones and diagnostics from the local store without polling, dispatching or using a turn.",
+      annotations: { readOnlyHint: true },
+      inputSchema: InspectHandoffInputSchema.shape,
+    },
+    async (args) => {
+      try { return formatToolSuccess(service.inspectHandoff(args)); }
+      catch (err) { return formatToolError(err); }
+    },
+  );
+
+  server.registerTool(
+    "bridge_retry_verification",
+    {
+      title: "Retry Verification of a Saved Reply",
+      description: "Retries only the pending Git and PR observations for the exact handoff and turn. Does not resend the prompt or authorize publication.",
+      inputSchema: RetryVerificationInputSchema.shape,
+    },
+    async (args) => {
+      try { return formatToolSuccess(await service.retryVerification(args)); }
+      catch (err) { return formatToolError(err); }
     },
   );
 
