@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from "node:fs";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { BridgeService } from "./bridge-service.js";
 import { loadBridgeConfig } from "./config.js";
@@ -13,8 +14,190 @@ function parseConfigArg(argv: readonly string[]): string | undefined {
   return undefined;
 }
 
+function getFlag(argv: readonly string[], name: string): string | undefined {
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === name && typeof argv[i + 1] === "string") {
+      return argv[i + 1];
+    }
+  }
+  return undefined;
+}
+
+function getFlags(argv: readonly string[], name: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === name && typeof argv[i + 1] === "string") {
+      out.push(argv[i + 1]!);
+    }
+  }
+  return out;
+}
+
+function parseWaitMs(argv: readonly string[]): number | undefined {
+  const raw = getFlag(argv, "--wait-ms");
+  if (raw === undefined) return undefined;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < 0 || num > 120_000) {
+    throw new Error(`Invalid --wait-ms "${raw}". Expected an integer between 0 and 120000.`);
+  }
+  return num;
+}
+
+async function runCliCommand(command: string, args: readonly string[]): Promise<boolean> {
+  if (command === "sessions-list") {
+    const configPath = getFlag(args, "--config");
+    const targetId = getFlag(args, "--target");
+    if (!targetId) {
+      throw new Error(
+        "Usage: clawhandoff sessions-list --config <config.json> --target <targetId> [--title <title>]",
+      );
+    }
+    const service = new BridgeService(loadBridgeConfig(configPath));
+    try {
+      const result = await service.listSessions({ targetId, title: getFlag(args, "--title") });
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    } finally {
+      await service.close();
+    }
+    return true;
+  }
+
+  if (command === "session-read") {
+    const configPath = getFlag(args, "--config");
+    const targetId = getFlag(args, "--target");
+    const sessionId = getFlag(args, "--session-id");
+    const cliSessionId = getFlag(args, "--cli-session-id");
+    const title = getFlag(args, "--title");
+    if (!targetId || (!sessionId && !cliSessionId && !title)) {
+      throw new Error(
+        "Usage: clawhandoff session-read --config <config.json> --target <targetId> (--session-id <local_...> | --cli-session-id <uuid> | --title <title>)",
+      );
+    }
+    const service = new BridgeService(loadBridgeConfig(configPath));
+    try {
+      const result = await service.readSession({ targetId, sessionId, cliSessionId, title });
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    } finally {
+      await service.close();
+    }
+    return true;
+  }
+
+  if (command === "claude-design-send") {
+    const configPath = getFlag(args, "--config");
+    const taskFile = getFlag(args, "--task");
+    const waitBudgetMs = parseWaitMs(args);
+    let payload: unknown;
+
+    if (taskFile) {
+      const raw = JSON.parse(readFileSync(taskFile, "utf8")) as Record<string, unknown>;
+      payload = waitBudgetMs !== undefined ? { ...raw, waitBudgetMs } : raw;
+    } else {
+      const targetId = getFlag(args, "--target");
+      const requestId = getFlag(args, "--request-id");
+      const title = getFlag(args, "--title");
+      const sessionId = getFlag(args, "--session-id");
+      const cliSessionId = getFlag(args, "--cli-session-id");
+      const expectedCwd = getFlag(args, "--expected-cwd");
+      const workspaceRoot = getFlag(args, "--workspace-root");
+      const briefArg = getFlag(args, "--brief");
+      const briefFile = getFlag(args, "--brief-file");
+      const taskTitle = getFlag(args, "--task-title");
+      const files = getFlags(args, "--file");
+      const acceptanceCriteria = getFlags(args, "--criterion");
+      const outputFiles = getFlags(args, "--output-file");
+      const outputDirectories = getFlags(args, "--output-dir");
+      const brief = briefFile ? readFileSync(briefFile, "utf8") : briefArg;
+
+      if (!targetId || !requestId || !brief || (!title && !sessionId && !cliSessionId)) {
+        throw new Error(
+          "Usage: clawhandoff claude-design-send --config <config.json> (--task <task.json> | --target <targetId> --request-id <id> (--title <title> | --session-id <local_...>) [--expected-cwd <dir>] (--brief <text> | --brief-file <path>) [--file <path> ...] [--criterion <text> ...] [--output-file <path> ...] [--output-dir <dir> ...]) [--wait-ms <ms>]",
+        );
+      }
+
+      payload = {
+        targetId,
+        existingSession: {
+          ...(sessionId ? { sessionId } : {}),
+          ...(cliSessionId ? { cliSessionId } : {}),
+          ...(title ? { title } : {}),
+          ...(expectedCwd ? { expectedCwd } : {}),
+        },
+        designTask: {
+          requestId,
+          ...(taskTitle ? { title: taskTitle } : {}),
+          brief,
+          files,
+          ...(workspaceRoot ? { workspaceRoot } : {}),
+          ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
+          ...(outputFiles.length > 0 ? { outputFiles } : {}),
+          ...(outputDirectories.length > 0 ? { outputDirectories } : {}),
+        },
+        ...(waitBudgetMs !== undefined ? { waitBudgetMs } : {}),
+      };
+    }
+
+    const service = new BridgeService(loadBridgeConfig(configPath));
+    try {
+      const result = await service.startExistingHandoff(payload);
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    } finally {
+      await service.close();
+    }
+    return true;
+  }
+
+  if (command === "handoff-attach") {
+    const configPath = getFlag(args, "--config");
+    const handoffId = getFlag(args, "--handoff-id");
+    const waitBudgetMs = parseWaitMs(args);
+    if (!handoffId) {
+      throw new Error(
+        "Usage: clawhandoff handoff-attach --config <config.json> --handoff-id <hoff_...> [--wait-ms <ms>]",
+      );
+    }
+    const service = new BridgeService(loadBridgeConfig(configPath));
+    try {
+      const result = await service.attachHandoff({ handoffId, waitBudgetMs });
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    } finally {
+      await service.close();
+    }
+    return true;
+  }
+
+  if (command === "handoff-inspect") {
+    const configPath = getFlag(args, "--config");
+    const handoffId = getFlag(args, "--handoff-id");
+    if (!handoffId) {
+      throw new Error(
+        "Usage: clawhandoff handoff-inspect --config <config.json> --handoff-id <hoff_...>",
+      );
+    }
+    const service = new BridgeService(loadBridgeConfig(configPath));
+    try {
+      const result = service.inspectHandoff({ handoffId });
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    } finally {
+      await service.close();
+    }
+    return true;
+  }
+
+  return false;
+}
+
 async function main(): Promise<void> {
-  const configPath = parseConfigArg(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  if (argv[0] && !argv[0].startsWith("-")) {
+    const handled = await runCliCommand(argv[0], argv.slice(1));
+    if (handled) return;
+    throw new Error(
+      `Unknown subcommand "${argv[0]}". Supported commands: sessions-list, session-read, claude-design-send, handoff-attach, handoff-inspect (or run without a subcommand to start the MCP stdio server).`,
+    );
+  }
+
+  const configPath = parseConfigArg(argv);
   const config = loadBridgeConfig(configPath);
   const service = new BridgeService(config);
   const server = createBridgeMcpServer(service);
@@ -24,7 +207,9 @@ async function main(): Promise<void> {
   const shutdown = () => {
     if (closing) return;
     closing = true;
-    void service.close().catch(() => { process.exitCode = 1; });
+    void service.close().catch(() => {
+      process.exitCode = 1;
+    });
   };
   process.stdin.once("end", shutdown);
   process.once("SIGINT", shutdown);

@@ -25,6 +25,21 @@ const needsEvidence = resultBlock({
   claimedChecks: [],
 });
 
+function assertLateObservationIgnored(store: BridgeStore, { handoffId, turnId }: { handoffId: string; turnId: string }) {
+  const turn = store.getLatestTurn(handoffId);
+  const session = store.getSession(handoffId);
+  assert.equal(turn?.turnId, turnId);
+  store.updateTurnObservation({
+    handoffId, turnId,
+    observed: { reachableRefVerified: false, reconciledPrState: "unknown" },
+    directive: { action: "POLL_ATTACH", reason: "stale observer timeout", remainingTurnBudget: null },
+    errorText: "stale observer timeout",
+    now: "2099-01-01T00:00:00.000Z",
+  });
+  assert.deepEqual(store.getLatestTurn(handoffId), turn);
+  assert.deepEqual(store.getSession(handoffId), session);
+}
+
 function setup(queuedPrompts: Array<Record<string, unknown>>) {
   const fixture = createTempGitFixture();
   const dataDir = mkdtempSync(join(tmpdir(), "clawhandoff-acp-reconcile-"));
@@ -90,10 +105,12 @@ test("ACP: a prompt that ends without any reply settles as failed, and the hando
   // The first prompt ends with end_turn and no text, as an agent does when every model failed auth.
   const ctx = setup([{ delayMs: 20, replyText: "" }, { delayMs: 20, replyText: needsEvidence }]);
   const service = new BridgeService(ctx.config);
+  const independentStore = new BridgeStore(join(ctx.dataDir, "bridge-state.sqlite"));
   try {
     const started = await service.startHandoff({ targetId: "codex", waitBudgetMs: 5_000, envelope: ctx.envelope });
     assert.equal(started.lifecycleStatus, "failed");
     assert.match(started.observed.verificationNotes?.join(" ") ?? "", /ended without a reply \(stopReason=end_turn\)/);
+    assertLateObservationIgnored(independentStore, started);
 
     const next = await service.continueHandoff({
       handoffId: started.handoffId,
@@ -105,6 +122,7 @@ test("ACP: a prompt that ends without any reply settles as failed, and the hando
     assert.equal(next.lifecycleStatus, "settled");
     assert.equal(next.reported?.disposition, "needs_evidence");
   } finally {
+    independentStore.close();
     await service.close();
     ctx.restoreEnv();
   }
@@ -148,6 +166,7 @@ test("an exact reply survives failed verification and restart without another pr
     assert.equal(blocked.observed.reconciledPrUrl, url);
     assert.equal(blocked.dispatchState, "uncertain");
     const now = new Date().toISOString();
+    assertLateObservationIgnored(independentStore, blocked);
     assert.equal(independentStore.markAborted(args.handoffId, args.turnId, "late remote cancellation", now, blocked.dispatchState), false);
     independentStore.recordDispatched({ ...args, remoteSessionKey: "stale-session", runId: "stale-run", now });
     assert.deepEqual(first.inspectHandoff({ handoffId: args.handoffId, expectedTurnId: args.turnId }), blocked);
@@ -194,6 +213,7 @@ test("an exact reply survives failed verification and restart without another pr
     assert.equal(done.verificationPending, false);
     assert.equal(done.verificationError, undefined);
     assert.equal(done.rawReplyText, reply);
+    assertLateObservationIgnored(independentStore, done);
     assert.equal(done.orchestratorDirective.remainingTurnBudget, null);
     assert.deepEqual(await restarted.retryVerification(args), done);
     assert.equal(readFileSync(acpFile, "utf8"), priorTransportState);

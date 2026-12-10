@@ -5,6 +5,30 @@ import { A2AClient, type A2ATurnObservation } from "./a2a-client.js";
 import { AcpSessionClient, resolveAcpLaunchCommand } from "./acp-client.js";
 import { githubCloneUrl, parseCandidateRef, type CandidateRefLocation } from "./candidate-ref.js";
 import {
+  discoverMetadataFiles,
+  locateTranscriptFile,
+  normalizeDesignFiles,
+  normalizeDesignOutputDirectories,
+  normalizeDesignOutputFiles,
+  sameCanonicalPath,
+} from "./claude-design-paths.js";
+import {
+  buildLocalPreSendRefusalObservation,
+  compileClaudeDesignPrompt,
+  listClaudeDesktopSessions,
+  observeClaudeDesignTask,
+  readClaudeDesktopSession,
+  sendClaudeDesignTask,
+  type ClaudeDesignObservationResult,
+  type ClaudeDesignSendRequest,
+} from "./claude-design-session.js";
+import type {
+  ClaudeDesignContract,
+  ClaudeDesktopTargetConfig,
+  ClaudeSessionSummary,
+  ExistingSessionSelector,
+} from "./claude-design-types.js";
+import {
   BrowserNotReady,
   BrowserUnattachedBeforeTyping,
   ChromeChat,
@@ -38,8 +62,9 @@ import {
   compileInitialHandoffPrompt,
   parseReportedResult,
 } from "./prompt-compiler.js";
-import { validateAndNormalizeEnvelope } from "./schema.js";
+import { StartExistingHandoffInputSchema, validateAndNormalizeEnvelope } from "./schema.js";
 import { BridgeStore } from "./store.js";
+import { contractFingerprint, targetFingerprint } from "./target-identity.js";
 import {
   BridgeError,
   type A2ATargetConfig,
@@ -73,6 +98,28 @@ interface BrowserPublicationCheck {
   landed?: { url: string; headSha: string };
   /** The head moved to a commit without the verified tree. */
   foreign?: string;
+}
+
+interface IncomingDesignRequestSpec {
+  targetId: string;
+  targetFp: string;
+  selector: ExistingSessionSelector;
+  requestId: string;
+  taskTitle?: string;
+  brief: string;
+  rawFiles: ReadonlyArray<string | { path: string; kind?: "brief" | "html" | "image" | "file"; label?: string }>;
+  requestedWorkspaceRoot?: string;
+  acceptanceCriteria: string[];
+  rawOutputFiles: string[];
+  rawOutputDirectories: string[];
+  envelope?: Record<string, unknown>;
+}
+
+interface InFlightDesignStart {
+  incoming: IncomingDesignRequestSpec;
+  resolvedContract?: ClaudeDesignContract;
+  handoffId?: string;
+  promise: Promise<HandoffResultEnvelopeV2>;
 }
 
 interface DirectiveOverride {
@@ -109,6 +156,7 @@ export class BridgeService {
   private readonly codexClients = new Map<string, CodexAppServerClient>();
   private readonly acpClients = new Map<string, AcpSessionClient>();
   private readonly inFlightMutations = new Set<string>();
+  private readonly inFlightStarts = new Map<string, InFlightDesignStart>();
 
   constructor(config: BridgeConfig) {
     this.config = config;
@@ -211,6 +259,9 @@ export class BridgeService {
   }
 
   private buildRemoteSessionKey(target: BridgeTargetConfig, handoffId: string): string {
+    if (target.transport === "desktop") {
+      throw new BridgeError("INVALID_INPUT", "Desktop targets require an explicit existing session binding.");
+    }
     if (target.transport === "browser") return `browser:${target.sessionUrl}`;
     if (target.transport === "a2a") return `a2a:${normalizeA2ABaseUrl(target.url)}#${handoffId}`;
     if (target.transport === "codex") return `codex:${target.targetId}#${handoffId}`;
@@ -220,6 +271,7 @@ export class BridgeService {
 
   private sessionTransport(session: SessionRecord): TargetTransport {
     const key = session.remoteSessionKey ?? "";
+    if (key.startsWith("desktop:")) return "desktop";
     if (key.startsWith("browser:")) return "browser";
     if (key.startsWith("a2a:")) return "a2a";
     if (key.startsWith("codex:")) return "codex";
@@ -230,6 +282,12 @@ export class BridgeService {
   private sessionMatchesTarget(session: SessionRecord, target: BridgeTargetConfig): boolean {
     const key = session.remoteSessionKey;
     if (!key) return false;
+    if (target.transport === "desktop") {
+      return (
+        key.startsWith("desktop:claude:") &&
+        (!session.targetFingerprint || session.targetFingerprint === targetFingerprint(target))
+      );
+    }
     if (target.transport === "browser") {
       return (
         key.startsWith("browser:") &&
@@ -246,6 +304,7 @@ export class BridgeService {
       return key === `acp:${resolveAcpLaunchCommand(target).agentLabel}#${session.handoffId}`;
     }
     return (
+      !key.startsWith("desktop:") &&
       !key.startsWith("browser:") &&
       !key.startsWith("a2a:") &&
       !key.startsWith("codex:") &&
@@ -271,12 +330,65 @@ export class BridgeService {
     return target;
   }
 
+  async listSessions(params: {
+    targetId: string;
+    title?: string;
+  }): Promise<{ targetId: string; sessions: ClaudeSessionSummary[] }> {
+    const target = this.getTarget(params.targetId);
+    if (target.transport !== "desktop" || target.provider !== "claude") {
+      throw new BridgeError("INVALID_INPUT", "Session discovery requires a Claude desktop target.");
+    }
+    return {
+      targetId: params.targetId,
+      sessions: listClaudeDesktopSessions(target, { title: params.title }),
+    };
+  }
+
+  async readSession(params: {
+    targetId: string;
+    sessionId?: string;
+    cliSessionId?: string;
+    title?: string;
+  }): Promise<ClaudeSessionSummary> {
+    const target = this.getTarget(params.targetId);
+    if (target.transport !== "desktop" || target.provider !== "claude") {
+      throw new BridgeError("INVALID_INPUT", "Session inspection requires a Claude desktop target.");
+    }
+    return readClaudeDesktopSession(target, {
+      sessionId: params.sessionId,
+      cliSessionId: params.cliSessionId,
+      title: params.title,
+    }).summary;
+  }
+
   async preflight(params: {
     targetId: string;
     repoId?: string;
     issueQuery?: string;
   }): Promise<PreflightResult> {
     const target = this.getTarget(params.targetId);
+    if (target.transport === "desktop") {
+      const sessions = listClaudeDesktopSessions(target);
+      const ready = sessions.filter((s) => s.canSend);
+      return {
+        targetId: params.targetId,
+        transport: "desktop",
+        gatewayHealthy: false,
+        targetHealthy: ready.length > 0,
+        authReady: ready.length > 0,
+        agentFound: sessions.length > 0,
+        availableAgentIds: sessions.map((s) => `${s.title} (${s.sessionId})`),
+        rivalPullRequests: await this.githubReconciler.findRivalPullRequests(params),
+        ...(ready.length === 0
+          ? {
+              remediation:
+                sessions.length === 0
+                  ? "No allowlisted Claude Desktop Code sessions were found in sessionDirectory."
+                  : `Allowlisted sessions found (${sessions.length}), but none are ready to send: ${sessions.map((s) => `${s.title}: ${s.sendBlockedReason ?? "not ready"}`).join("; ")}`,
+            }
+          : {}),
+      };
+    }
     if (target.transport === "browser") {
       await this.browser(target).read();
       return {
@@ -450,6 +562,12 @@ export class BridgeService {
       this.config.defaultPublisherOwner ?? "remote_gated",
     );
     const target = this.getTarget(params.targetId);
+    if (target.transport === "desktop") {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        "Existing Claude Desktop targets must be invoked via bridge_handoff_start_existing with an explicit existingSession selector.",
+      );
+    }
     if ((target.transport === "browser" || target.transport === "a2a") && params.worktreeName) {
       throw new BridgeError(
         "INVALID_INPUT",
@@ -577,6 +695,600 @@ export class BridgeService {
     });
   }
 
+  private assertDesignFilesAndOutputsMatch(
+    requestId: string,
+    expectedRoot: string,
+    expectedFiles: ReadonlyArray<{ matchKey: string; kind: string; label?: string }>,
+    expectedCriteria: ReadonlyArray<string>,
+    expectedOutputFiles: ReadonlyArray<{ matchKey: string }>,
+    expectedOutputDirs: ReadonlyArray<{ matchKey: string }>,
+    incoming: IncomingDesignRequestSpec,
+  ): void {
+    const normalizedIncomingFiles = normalizeDesignFiles(incoming.rawFiles, expectedRoot);
+    const sameFiles =
+      normalizedIncomingFiles.length === expectedFiles.length &&
+      normalizedIncomingFiles.every(
+        (f, i) =>
+          f.matchKey === expectedFiles[i]!.matchKey &&
+          f.kind === expectedFiles[i]!.kind &&
+          (f.label ?? "") === (expectedFiles[i]!.label ?? ""),
+      );
+    if (!sameFiles) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${requestId}" already exists with a different file list, kind, or file label.`,
+      );
+    }
+
+    const sameCriteria =
+      incoming.acceptanceCriteria.length === expectedCriteria.length &&
+      incoming.acceptanceCriteria.every((c, i) => c === expectedCriteria[i]);
+    if (!sameCriteria) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${requestId}" already exists with different acceptanceCriteria.`,
+      );
+    }
+
+    const normalizedIncomingOutputFiles = normalizeDesignOutputFiles(
+      incoming.rawOutputFiles,
+      expectedRoot,
+    );
+    const sameOutputFiles =
+      normalizedIncomingOutputFiles.length === expectedOutputFiles.length &&
+      normalizedIncomingOutputFiles.every((o, i) => o.matchKey === expectedOutputFiles[i]!.matchKey);
+    if (!sameOutputFiles) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${requestId}" already exists with different outputFiles.`,
+      );
+    }
+
+    const normalizedIncomingOutputDirs = normalizeDesignOutputDirectories(
+      incoming.rawOutputDirectories,
+      expectedRoot,
+    );
+    const sameOutputDirs =
+      normalizedIncomingOutputDirs.length === expectedOutputDirs.length &&
+      normalizedIncomingOutputDirs.every((d, i) => d.matchKey === expectedOutputDirs[i]!.matchKey);
+    if (!sameOutputDirs) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${requestId}" already exists with different outputDirectories.`,
+      );
+    }
+  }
+
+  private assertDesignContractMatches(
+    existing: {
+      handoffId: string;
+      requestId: string;
+      targetId: string;
+      targetFingerprint?: string;
+      bound?: ClaudeDesignContract;
+    },
+    incoming: IncomingDesignRequestSpec,
+  ): void {
+    const bound = existing.bound;
+    if (
+      !bound ||
+      existing.targetId !== incoming.targetId ||
+      (existing.targetFingerprint && existing.targetFingerprint !== incoming.targetFp)
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" already belongs to a different target or contract; refusing to retarget.`,
+      );
+    }
+    if (bound.contractVersion !== 2 || !Array.isArray(bound.acceptanceCriteria)) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" belongs to an earlier persisted delivery (${existing.handoffId}) that lacks full prompt-contract fields required for safe equality verification. Refusing to map a new request onto it.`,
+        `Inspect or observe the original delivery directly via bridge_handoff_attach({ handoffId: "${existing.handoffId}" }) or clawhandoff handoff-attach --handoff-id ${existing.handoffId}.`,
+      );
+    }
+    const selector = incoming.selector;
+    if (selector.sessionId && selector.sessionId.toLowerCase() !== bound.desktopSessionId.toLowerCase()) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" is already bound to session "${bound.desktopSessionId}", not "${selector.sessionId}".`,
+      );
+    }
+    if (selector.cliSessionId && selector.cliSessionId.toLowerCase() !== bound.cliSessionId.toLowerCase()) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" is already bound to cliSessionId "${bound.cliSessionId}", not "${selector.cliSessionId}".`,
+      );
+    }
+    if (selector.title && selector.title.trim() !== bound.chatTitle) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" is already bound to chat "${bound.chatTitle}", not "${selector.title}".`,
+      );
+    }
+    if (selector.expectedCwd && !sameCanonicalPath(selector.expectedCwd, bound.expectedCwd)) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" is already bound to workspace "${bound.expectedCwd}", not "${selector.expectedCwd}".`,
+      );
+    }
+    if (
+      selector.expectedParentSessionId !== undefined &&
+      selector.expectedParentSessionId !== bound.parentSessionId
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" is already bound to a different parent session.`,
+      );
+    }
+    if (
+      selector.expectedRootSessionId !== undefined &&
+      selector.expectedRootSessionId !== bound.rootSessionId
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" is already bound to a different root session.`,
+      );
+    }
+    if (
+      incoming.requestedWorkspaceRoot &&
+      !sameCanonicalPath(incoming.requestedWorkspaceRoot, bound.workspaceRoot)
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" is already bound to workspaceRoot "${bound.workspaceRoot}", not "${incoming.requestedWorkspaceRoot}".`,
+      );
+    }
+    if ((incoming.taskTitle ?? "") !== (bound.taskTitle ?? "")) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" already exists with a different task title.`,
+      );
+    }
+    if (incoming.brief !== bound.brief) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" already exists with a different brief/content.`,
+      );
+    }
+    this.assertDesignFilesAndOutputsMatch(
+      existing.requestId,
+      bound.workspaceRoot,
+      bound.files,
+      bound.acceptanceCriteria,
+      bound.outputFiles ?? [],
+      bound.outputDirectories ?? [],
+      incoming,
+    );
+  }
+
+  private assertInFlightDesignRequestMatches(
+    active: InFlightDesignStart,
+    incoming: IncomingDesignRequestSpec,
+  ): void {
+    if (active.resolvedContract) {
+      this.assertDesignContractMatches(
+        {
+          handoffId: active.handoffId ?? "(in-flight)",
+          requestId: incoming.requestId,
+          targetId: active.incoming.targetId,
+          targetFingerprint: active.incoming.targetFp,
+          bound: active.resolvedContract,
+        },
+        incoming,
+      );
+      return;
+    }
+
+    const first = active.incoming;
+    if (first.targetId !== incoming.targetId || first.targetFp !== incoming.targetFp) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Concurrent call with requestId "${incoming.requestId}" targets a different Claude target.`,
+      );
+    }
+    if (
+      (first.selector.sessionId?.toLowerCase() ?? "") !== (incoming.selector.sessionId?.toLowerCase() ?? "") ||
+      (first.selector.cliSessionId?.toLowerCase() ?? "") !== (incoming.selector.cliSessionId?.toLowerCase() ?? "") ||
+      (first.selector.title?.trim() ?? "") !== (incoming.selector.title?.trim() ?? "") ||
+      Boolean(first.selector.expectedCwd) !== Boolean(incoming.selector.expectedCwd) ||
+      (first.selector.expectedCwd &&
+        incoming.selector.expectedCwd &&
+        !sameCanonicalPath(first.selector.expectedCwd, incoming.selector.expectedCwd)) ||
+      first.selector.expectedParentSessionId !== incoming.selector.expectedParentSessionId ||
+      first.selector.expectedRootSessionId !== incoming.selector.expectedRootSessionId ||
+      first.selector.expectedRevision !== incoming.selector.expectedRevision
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Concurrent call with requestId "${incoming.requestId}" specifies a different target session selector.`,
+      );
+    }
+    if (
+      Boolean(first.requestedWorkspaceRoot) !== Boolean(incoming.requestedWorkspaceRoot) ||
+      (first.requestedWorkspaceRoot &&
+        incoming.requestedWorkspaceRoot &&
+        !sameCanonicalPath(first.requestedWorkspaceRoot, incoming.requestedWorkspaceRoot))
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Concurrent call with requestId "${incoming.requestId}" specifies a different workspaceRoot.`,
+      );
+    }
+    if ((first.taskTitle ?? "") !== (incoming.taskTitle ?? "")) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Concurrent call with requestId "${incoming.requestId}" specifies a different task title.`,
+      );
+    }
+    if (first.brief !== incoming.brief) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Concurrent call with requestId "${incoming.requestId}" carries a different brief/content.`,
+      );
+    }
+    const commonRoot =
+      first.requestedWorkspaceRoot ??
+      first.selector.expectedCwd ??
+      incoming.requestedWorkspaceRoot ??
+      incoming.selector.expectedCwd;
+    if (commonRoot) {
+      const expectedFiles = normalizeDesignFiles(first.rawFiles, commonRoot);
+      const expectedOutFiles = normalizeDesignOutputFiles(first.rawOutputFiles, commonRoot);
+      const expectedOutDirs = normalizeDesignOutputDirectories(first.rawOutputDirectories, commonRoot);
+      this.assertDesignFilesAndOutputsMatch(
+        incoming.requestId,
+        commonRoot,
+        expectedFiles,
+        first.acceptanceCriteria,
+        expectedOutFiles,
+        expectedOutDirs,
+        incoming,
+      );
+    } else {
+      const sameCriteria =
+        first.acceptanceCriteria.length === incoming.acceptanceCriteria.length &&
+        first.acceptanceCriteria.every((c, i) => c === incoming.acceptanceCriteria[i]);
+      const sameRawFiles =
+        first.rawFiles.length === incoming.rawFiles.length &&
+        JSON.stringify(first.rawFiles) === JSON.stringify(incoming.rawFiles);
+      const sameOutputs =
+        JSON.stringify(first.rawOutputFiles) === JSON.stringify(incoming.rawOutputFiles) &&
+        JSON.stringify(first.rawOutputDirectories) === JSON.stringify(incoming.rawOutputDirectories);
+      if (!sameCriteria || !sameRawFiles || !sameOutputs) {
+        throw new BridgeError(
+          "INVALID_CONTRACT_CONFLICT",
+          `Concurrent call with requestId "${incoming.requestId}" carries different files, file labels, acceptanceCriteria, or output targets.`,
+        );
+      }
+    }
+    if (
+      contractFingerprint(first.envelope ?? null) !== contractFingerprint(incoming.envelope ?? null)
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Concurrent call with requestId "${incoming.requestId}" carries a different envelope contract.`,
+      );
+    }
+  }
+
+  private assertExistingDesignRequestMatches(
+    existing: SessionRecord,
+    incoming: IncomingDesignRequestSpec,
+  ): void {
+    this.assertDesignContractMatches(
+      {
+        handoffId: existing.handoffId,
+        requestId: existing.requestId,
+        targetId: existing.targetId,
+        targetFingerprint: existing.targetFingerprint,
+        bound: existing.envelope.claudeDesign,
+      },
+      incoming,
+    );
+  }
+
+  /**
+   * Starts or idempotently attaches to a durable design handoff targeting an allowlisted existing
+   * Claude Desktop Code conversation. Never broadens permissions or uses UI/focus/clipboard automation.
+   */
+  async startExistingHandoff(rawParams: unknown): Promise<HandoffResultEnvelopeV2> {
+    const parsed = StartExistingHandoffInputSchema.safeParse(rawParams);
+    if (!parsed.success) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `Invalid startExistingHandoff input: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+      );
+    }
+    const params = parsed.data;
+    const target = this.getTarget(params.targetId);
+    if (target.transport !== "desktop" || target.provider !== "claude") {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `Target "${params.targetId}" is not a Claude desktop target.`,
+      );
+    }
+
+    const requestId = params.designTask ? params.designTask.requestId : params.envelope!.requestId;
+    const brief = params.designTask ? params.designTask.brief : params.envelope!.outcome;
+    const rawFiles = params.designTask ? params.designTask.files : params.files ?? [];
+    const requestedWorkspaceRoot = params.designTask?.workspaceRoot ?? params.workspaceRoot;
+    const acceptanceCriteria = params.designTask
+      ? (params.designTask.acceptanceCriteria ?? [])
+      : (params.envelope?.acceptanceCriteria ?? []);
+    const rawOutputFiles = params.designTask
+      ? (params.designTask.outputFiles ?? [])
+      : (params.outputFiles ?? []);
+    const rawOutputDirectories = params.designTask
+      ? (params.designTask.outputDirectories ?? [])
+      : (params.outputDirectories ?? []);
+    const taskTitle = params.designTask ? params.designTask.title : params.envelope?.title;
+    const targetFp = targetFingerprint(target);
+
+    const incomingSpec: IncomingDesignRequestSpec = {
+      targetId: params.targetId,
+      targetFp,
+      selector: params.existingSession,
+      requestId,
+      ...(taskTitle !== undefined ? { taskTitle } : {}),
+      brief,
+      rawFiles,
+      ...(requestedWorkspaceRoot !== undefined ? { requestedWorkspaceRoot } : {}),
+      acceptanceCriteria,
+      rawOutputFiles,
+      rawOutputDirectories,
+      ...(params.envelope ? { envelope: params.envelope as unknown as Record<string, unknown> } : {}),
+    };
+
+    // Check in-process single-flight starts BEFORE SQLite so concurrent calls with the same
+    // requestId run the exact same prompt-contract equality check and coalesce onto one dispatch.
+    const activeStart = this.inFlightStarts.get(requestId);
+    if (activeStart) {
+      this.assertInFlightDesignRequestMatches(activeStart, incomingSpec);
+      return await activeStart.promise;
+    }
+
+    // Check already-persisted requestId immediately (strict conflict check before touching live provider).
+    const persisted = this.store.getSessionByRequestId(requestId);
+    if (persisted) {
+      this.assertExistingDesignRequestMatches(persisted, incomingSpec);
+      return await this.attachHandoff({
+        handoffId: persisted.handoffId,
+        waitBudgetMs: params.waitBudgetMs,
+      });
+    }
+
+    const entry: InFlightDesignStart = {
+      incoming: incomingSpec,
+      promise: undefined as unknown as Promise<HandoffResultEnvelopeV2>,
+    };
+    const promise = this.startExistingHandoffSingleFlight({
+      target,
+      incoming: incomingSpec,
+      inFlightEntry: entry,
+      params,
+    });
+    entry.promise = promise;
+    this.inFlightStarts.set(requestId, entry);
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightStarts.get(requestId)?.promise === promise) {
+        this.inFlightStarts.delete(requestId);
+      }
+    }
+  }
+
+  private async startExistingHandoffSingleFlight(ctx: {
+    target: ClaudeDesktopTargetConfig;
+    incoming: IncomingDesignRequestSpec;
+    inFlightEntry: InFlightDesignStart;
+    params: ReturnType<typeof StartExistingHandoffInputSchema.parse>;
+  }): Promise<HandoffResultEnvelopeV2> {
+    const { target, incoming, inFlightEntry, params } = ctx;
+    const {
+      targetFp,
+      requestId,
+      brief,
+      rawFiles,
+      requestedWorkspaceRoot,
+      acceptanceCriteria,
+      rawOutputFiles,
+      rawOutputDirectories,
+      taskTitle,
+    } = incoming;
+
+    // Resolve and verify the exact allowlisted open Claude Desktop Code chat before creating intent.
+    const resolved = readClaudeDesktopSession(target, params.existingSession);
+    const summary = resolved.summary;
+    if (!summary.canSend || !resolved.transcriptFile) {
+      throw new BridgeError(
+        "TARGET_UNAVAILABLE",
+        `Cannot send to Claude Desktop chat "${summary.title}" (${summary.sessionId}): ${summary.sendBlockedReason ?? "not ready"}. Zero messages were sent.`,
+        `Verify "${summary.title}" (sessionId=${summary.sessionId}, cliSessionId=${summary.cliSessionId}, cwd=${summary.cwd}) is open, uniquely titled, and idle.`,
+      );
+    }
+
+    if (target.allowedWorkspaces && target.allowedWorkspaces.length > 0) {
+      const workspaceAllowed = target.allowedWorkspaces.some((allowed) =>
+        sameCanonicalPath(summary.cwd, allowed),
+      );
+      if (!workspaceAllowed) {
+        throw new BridgeError(
+          "INVALID_CONTRACT_CONFLICT",
+          `Target chat "${summary.title}" workspace "${summary.cwd}" is outside this target's allowedWorkspaces. Zero messages were sent.`,
+        );
+      }
+    }
+
+    const workspaceRoot = requestedWorkspaceRoot ?? summary.cwd;
+    const normalizedFiles = normalizeDesignFiles(rawFiles, workspaceRoot);
+    const normalizedOutputFiles = normalizeDesignOutputFiles(rawOutputFiles, workspaceRoot);
+    const normalizedOutputDirectories = normalizeDesignOutputDirectories(
+      rawOutputDirectories,
+      workspaceRoot,
+    );
+
+    const designContract: ClaudeDesignContract = {
+      kind: "claude_design",
+      contractVersion: 2,
+      desktopSessionId: summary.sessionId,
+      cliSessionId: summary.cliSessionId,
+      chatTitle: summary.title,
+      expectedCwd: summary.cwd,
+      parentSessionId: summary.parentId,
+      rootSessionId: summary.rootId,
+      ...(taskTitle !== undefined ? { taskTitle } : {}),
+      brief,
+      workspaceRoot,
+      files: normalizedFiles,
+      acceptanceCriteria,
+      outputFiles: normalizedOutputFiles,
+      outputDirectories: normalizedOutputDirectories,
+    };
+    inFlightEntry.resolvedContract = designContract;
+
+    const envelope = params.envelope
+      ? validateAndNormalizeEnvelope(
+          { ...params.envelope, publisherOwner: params.envelope.publisherOwner ?? "none" },
+          "none",
+        )
+      : validateAndNormalizeEnvelope(
+          {
+            schemaVersion: "0.2",
+            requestId,
+            workspaceId: summary.cwd,
+            title: params.designTask?.title ?? `Design handoff: ${summary.title}`,
+            outcome: brief.length >= 10 ? brief.slice(0, 4_000) : `${brief} (design task)`.padEnd(10, "."),
+            mode: "implement",
+            publisherOwner: "none",
+            gitContext: {
+              repoId: "local/claude-design",
+              pinnedBaseCommitSha: "0".repeat(40),
+            },
+            requestedCapabilities: {
+              allowCodeEdit: true,
+              allowBranchPush: false,
+              allowManagedPublishStage: false,
+            },
+            advisoryInstructions: [],
+            priorEvidence: [],
+            acceptanceCriteria:
+              params.designTask?.acceptanceCriteria && params.designTask.acceptanceCriteria.length > 0
+                ? params.designTask.acceptanceCriteria
+                : [
+                    "Target chat receives the request in its existing context without UI focus disruption.",
+                    "Per-file Read evidence is corroborated in the same native turn.",
+                    "Concrete same-turn design decision or verified first output is recorded.",
+                  ],
+          },
+          "none",
+        );
+
+    if (
+      envelope.publisherOwner !== "none" ||
+      envelope.requestedCapabilities.allowBranchPush ||
+      envelope.requestedCapabilities.allowManagedPublishStage
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        "Claude desktop design handoffs are local-only (publisherOwner must be 'none', without branch push or publish stage).",
+      );
+    }
+
+    const fullEnvelope = { ...envelope, claudeDesign: designContract };
+    const handoffId = `hoff_${randomUUID()}`;
+    inFlightEntry.handoffId = handoffId;
+    const turnId = `turn_${randomUUID()}`;
+    const idempotencyKey = `idem_${randomUUID()}`;
+    const now = new Date().toISOString();
+    const promptText = compileClaudeDesignPrompt({
+      handoffId,
+      requestId,
+      brief,
+      workspaceRoot,
+      files: normalizedFiles,
+      acceptanceCriteria,
+      outputFiles: normalizedOutputFiles,
+      outputDirectories: normalizedOutputDirectories,
+    });
+
+    const reqFp = contractFingerprint({
+      targetId: params.targetId,
+      targetFp,
+      requestId,
+      designContract,
+    });
+
+    const remoteSessionKey = `desktop:claude:${summary.sessionId}`;
+    const createParams = {
+      metadataFile: resolved.metadataFile,
+      transcriptFile: resolved.transcriptFile,
+      selectedRevision: summary.revision,
+    };
+
+    const sessionRecord: SessionRecord = {
+      handoffId,
+      requestId,
+      workspaceId: fullEnvelope.workspaceId,
+      targetId: params.targetId,
+      title: fullEnvelope.title,
+      mode: fullEnvelope.mode,
+      publisherOwner: "none",
+      repoId: fullEnvelope.gitContext.repoId,
+      pinnedBaseCommitSha: fullEnvelope.gitContext.pinnedBaseCommitSha,
+      lockedPaths: fullEnvelope.gitContext.lockedPaths ?? [],
+      envelope: fullEnvelope,
+      remoteSessionKey,
+      remoteSessionId: summary.cliSessionId,
+      targetFingerprint: targetFp,
+      requestFingerprint: reqFp,
+      existingSession: {
+        sessionId: summary.sessionId,
+        cliSessionId: summary.cliSessionId,
+        title: summary.title,
+        expectedCwd: summary.cwd,
+        expectedParentSessionId: summary.parentId,
+        expectedRootSessionId: summary.rootId,
+        expectedRevision: summary.revision,
+      },
+      lifecycleStatus: "running",
+      maxAutonomousTurns: null,
+      sameBlockerStreak: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    try {
+      this.store.createInitialIntent({
+        session: sessionRecord,
+        turn: {
+          turnId,
+          idempotencyKey,
+          promptText,
+          createParamsJson: JSON.stringify(createParams),
+          now,
+        },
+      });
+    } catch (err) {
+      // Cross-process race on UNIQUE(request_id): verify contract equality and attach without resending.
+      const winner = this.store.getSessionByRequestId(requestId);
+      if (winner) {
+        this.assertExistingDesignRequestMatches(winner, incoming);
+        return await this.attachHandoff({
+          handoffId: winner.handoffId,
+          waitBudgetMs: params.waitBudgetMs,
+        });
+      }
+      throw err;
+    }
+
+    return await this.attachHandoff({
+      handoffId,
+      waitBudgetMs: params.waitBudgetMs,
+    });
+  }
+
   /** Read one consistent local snapshot without contacting the target, Git, or GitHub. */
   inspectHandoff(params: { handoffId: string; expectedTurnId?: string }): HandoffResultEnvelopeV2 {
     return this.store.withTransaction(() => {
@@ -638,6 +1350,9 @@ export class BridgeService {
       if (hasPendingReply(latestTurn)) return await this.verifyCheckpoint(session, latestTurn);
       const target = this.targetForSession(session);
       const waitBudgetMs = params.waitBudgetMs ?? this.config.defaultWaitBudgetMs ?? 30_000;
+      if (target.transport === "desktop") {
+        return await this.attachClaudeDesktopTurn(session, latestTurn, target, waitBudgetMs);
+      }
       if (target.transport === "browser") {
         return await this.attachBrowserTurn(session, latestTurn, target, waitBudgetMs);
       }
@@ -732,6 +1447,281 @@ export class BridgeService {
       });
     } finally {
       this.inFlightMutations.delete(params.handoffId);
+    }
+  }
+
+  private async attachClaudeDesktopTurn(
+    session: SessionRecord,
+    turn: TurnRecord,
+    target: ClaudeDesktopTargetConfig,
+    waitBudgetMs: number,
+  ): Promise<HandoffResultEnvelopeV2> {
+    const { handoffId } = session;
+    const { turnId } = turn;
+    const contract = session.envelope.claudeDesign;
+    if (!contract || contract.kind !== "claude_design") {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Handoff "${handoffId}" is missing its pinned Claude design contract.`,
+      );
+    }
+
+    const createParams = turn.createParamsJson
+      ? (JSON.parse(turn.createParamsJson) as {
+          metadataFile?: string;
+          transcriptFile?: string;
+          selectedRevision?: string;
+        })
+      : {};
+    const metadataFile =
+      createParams.metadataFile ??
+      discoverMetadataFiles(target.sessionDirectory).get(contract.desktopSessionId);
+    const transcriptFile =
+      createParams.transcriptFile ??
+      locateTranscriptFile(target.transcriptDirectories, contract.cliSessionId);
+    if (!metadataFile || !transcriptFile) {
+      throw new BridgeError(
+        "TARGET_UNAVAILABLE",
+        `Cannot locate metadata or transcript files for Claude session "${contract.desktopSessionId}" (${contract.cliSessionId}).`,
+      );
+    }
+
+    const controlDirectory =
+      target.controlDirectory ?? join(this.config.dataDir, "claude-design", target.targetId);
+
+    const req: ClaudeDesignSendRequest = {
+      ...(contract.contractVersion === 2 ? { contractVersion: 2 as const } : {}),
+      requestId: session.requestId,
+      handoffId,
+      turnId,
+      turnNumber: turn.turnNumber,
+      desktopSessionId: contract.desktopSessionId,
+      cliSessionId: contract.cliSessionId,
+      title: contract.chatTitle,
+      expectedCwd: contract.expectedCwd,
+      parentSessionId: contract.parentSessionId,
+      rootSessionId: contract.rootSessionId,
+      promptText: turn.promptText,
+      workspaceRoot: contract.workspaceRoot,
+      files: contract.files,
+      ...(contract.outputFiles ? { outputFiles: contract.outputFiles } : {}),
+      ...(contract.outputDirectories ? { outputDirectories: contract.outputDirectories } : {}),
+      controlDirectory,
+      metadataFile,
+      transcriptFile,
+    };
+
+    const recordDispatchIfNeeded = (providerMessageId?: string) => {
+      const currentTurn = this.requireLatestTurn(handoffId);
+      if (!currentTurn.runId && (providerMessageId || currentTurn.dispatchState === "uncertain")) {
+        this.store.recordDispatched({
+          handoffId,
+          turnId,
+          remoteSessionKey: session.remoteSessionKey ?? `desktop:claude:${contract.desktopSessionId}`,
+          remoteSessionId: contract.cliSessionId,
+          runId: providerMessageId
+            ? `claude-design:${providerMessageId}`
+            : `claude-design:${turn.idempotencyKey}`,
+          now: new Date().toISOString(),
+        });
+      }
+    };
+
+    let obs: ClaudeDesignObservationResult | undefined;
+    if (turn.dispatchState === "prepared") {
+      let claimed = false;
+      try {
+        obs = await sendClaudeDesignTask(
+          target,
+          req,
+          async () => {
+            if (!this.store.claimDispatch(handoffId, turnId)) {
+              throw new BridgeError("BUSY_ACTIVE_TURN", "Another coordinator owns this Claude design dispatch.");
+            }
+            claimed = true;
+          },
+          { configPath: this.config.configFilePath },
+        );
+        if (obs.providerMessageId) {
+          recordDispatchIfNeeded(obs.providerMessageId);
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (!claimed && this.requireLatestTurn(handoffId).dispatchState === "prepared") {
+          // Confirmed pre-send local refusal (zero messages sent!).
+          const refusal = buildLocalPreSendRefusalObservation({
+            handoffId,
+            requestId: session.requestId,
+            turnId,
+            turnNumber: turn.turnNumber,
+            target: {
+              desktopSessionId: contract.desktopSessionId,
+              cliSessionId: contract.cliSessionId,
+              title: contract.chatTitle,
+              cwd: contract.expectedCwd,
+              parentId: contract.parentSessionId,
+              rootId: contract.rootSessionId,
+            },
+            files: contract.files,
+            reason: message,
+            configPath: this.config.configFilePath,
+          });
+          this.store.settleTurn({
+            handoffId,
+            turnId,
+            lifecycleStatus: "failed",
+            dispatchState: "failed",
+            observed: {
+              reachableRefVerified: false,
+              reconciledPrState: "none",
+              verificationNotes: [message],
+              claudeDesign: refusal,
+            },
+            directive: {
+              action: "ESCALATE_TO_HUMAN",
+              reason: message,
+              remainingTurnBudget: null,
+            },
+            sameBlockerStreak: 0,
+            errorText: message,
+            allowPrepared: true,
+            now: new Date().toISOString(),
+          });
+          return this.buildEnvelopeFromRecords(
+            this.requireSession(handoffId),
+            this.requireLatestTurn(handoffId),
+          );
+        }
+        // Claim was already crossed: never resend, observe durable state instead!
+        obs = await observeClaudeDesignTask(target, req, {
+          observerWaitExpired: false,
+          configPath: this.config.configFilePath,
+        });
+      }
+    }
+
+    const deadline = Date.now() + waitBudgetMs;
+    for (;;) {
+      obs ??= await observeClaudeDesignTask(target, req, {
+        observerWaitExpired: false,
+        configPath: this.config.configFilePath,
+      });
+
+      if (obs.providerMessageId) {
+        recordDispatchIfNeeded(obs.providerMessageId);
+      }
+
+      if (obs.state === "completed") {
+        const designStarted = obs.observed.milestones.designStarted.observed;
+        const action: OrchestratorAction = designStarted ? "COMPLETE" : "ESCALATE_TO_HUMAN";
+        const reason = designStarted
+          ? obs.reason
+          : `${obs.reason} Design start is not evidenced (missing concrete design decision or first output).`;
+        this.store.settleTurn({
+          handoffId,
+          turnId,
+          lifecycleStatus: "settled",
+          dispatchState: "settled",
+          rawReplyText: obs.answer,
+          observed: {
+            reachableRefVerified: false,
+            reconciledPrState: "none",
+            verificationNotes: [reason],
+            claudeDesign: obs.observed,
+          },
+          directive: {
+            action,
+            reason,
+            remainingTurnBudget: null,
+          },
+          sameBlockerStreak: 0,
+          now: new Date().toISOString(),
+        });
+        return this.buildEnvelopeFromRecords(
+          this.requireSession(handoffId),
+          this.requireLatestTurn(handoffId),
+        );
+      }
+
+      if (obs.state === "refused" || obs.state === "failed") {
+        this.store.settleTurn({
+          handoffId,
+          turnId,
+          lifecycleStatus: "failed",
+          dispatchState: "failed",
+          observed: {
+            reachableRefVerified: false,
+            reconciledPrState: "none",
+            verificationNotes: [obs.reason],
+            claudeDesign: obs.observed,
+          },
+          directive: {
+            action: "ESCALATE_TO_HUMAN",
+            reason: obs.reason,
+            remainingTurnBudget: null,
+          },
+          sameBlockerStreak: 0,
+          errorText: obs.reason,
+          allowPrepared: true,
+          now: new Date().toISOString(),
+        });
+        return this.buildEnvelopeFromRecords(
+          this.requireSession(handoffId),
+          this.requireLatestTurn(handoffId),
+        );
+      }
+
+      if (obs.state === "uncertain") {
+        const observedPayload: ObservedResult = {
+          reachableRefVerified: false,
+          reconciledPrState: "none",
+          verificationNotes: [obs.reason],
+          claudeDesign: obs.observed,
+        };
+        const directive = {
+          action: "POLL_ATTACH" as const,
+          reason: obs.reason,
+          remainingTurnBudget: null,
+        };
+        this.store.markTurnUncertain({
+          handoffId,
+          turnId,
+          errorText: obs.reason,
+          observed: observedPayload,
+          directive,
+          now: new Date().toISOString(),
+        });
+        return this.inspectHandoff({ handoffId, expectedTurnId: turnId });
+      }
+
+      if (Date.now() >= deadline) {
+        const finalObs = await observeClaudeDesignTask(target, req, {
+          observerWaitExpired: true,
+          configPath: this.config.configFilePath,
+        });
+        const observedPayload: ObservedResult = {
+          reachableRefVerified: false,
+          reconciledPrState: "none",
+          verificationNotes: [finalObs.reason],
+          claudeDesign: finalObs.observed,
+        };
+        const directive = {
+          action: "POLL_ATTACH" as const,
+          reason: finalObs.reason,
+          remainingTurnBudget: null,
+        };
+        this.store.updateTurnObservation({
+          handoffId,
+          turnId,
+          observed: observedPayload,
+          directive,
+          now: new Date().toISOString(),
+        });
+        return this.inspectHandoff({ handoffId, expectedTurnId: turnId });
+      }
+
+      await delay(Math.min(150, Math.max(10, deadline - Date.now())));
+      obs = undefined;
     }
   }
 
@@ -1528,7 +2518,7 @@ export class BridgeService {
     this.inFlightMutations.add(params.handoffId);
     try {
       const session = this.requireSession(params.handoffId);
-      this.targetForSession(session);
+      const target = this.targetForSession(session);
       const latestTurn = this.requireLatestTurn(params.handoffId);
 
       if (
@@ -1548,6 +2538,13 @@ export class BridgeService {
         throw new BridgeError(
           "INVALID_CONTRACT_CONFLICT",
           `Handoff "${params.handoffId}" was aborted and cannot be continued.`,
+        );
+      }
+
+      if (target.transport === "desktop") {
+        throw new BridgeError(
+          "INVALID_CONTRACT_CONFLICT",
+          "An existing Claude design handoff is bound to one native turn. Start a new handoff for a new request.",
         );
       }
 
@@ -1936,6 +2933,12 @@ export class BridgeService {
       return this.buildEnvelopeFromRecords(this.requireSession(session.handoffId), this.requireLatestTurn(session.handoffId));
     }
     const target = this.targetForSession(session);
+    if (target.transport === "desktop") {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        "An existing Claude Desktop session cannot be force-cancelled safely by the bridge. Pass localOnly=true to close local tracking without affecting the live chat.",
+      );
+    }
     if (target.transport === "browser") {
       throw new BridgeError("INVALID_CONTRACT_CONFLICT", "A browser chat cannot safely stop a specific run. Inspect the chat; localOnly=true closes tracking without stopping Robo.");
     }

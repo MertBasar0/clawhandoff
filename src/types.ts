@@ -1,4 +1,10 @@
 import type { BrowserCondition } from "./browser-health.js";
+import type {
+  ClaudeDesignContract,
+  ClaudeDesignObservedResult,
+  ClaudeDesktopTargetConfig,
+  ExistingSessionBinding,
+} from "./claude-design-types.js";
 
 export type BridgeErrorCode =
   | "INVALID_CONTRACT_CONFLICT"
@@ -54,7 +60,7 @@ export type DispatchState =
 
 export type ReconciledPrState = "none" | "open_verified" | "uncertain_in_flight";
 
-export type TargetTransport = "gateway" | "browser" | "a2a" | "codex" | "acp";
+export type TargetTransport = "gateway" | "browser" | "a2a" | "codex" | "acp" | "desktop";
 
 export interface GatewayTargetConfig {
   transport?: "gateway";
@@ -144,9 +150,12 @@ export type BridgeTargetConfig =
   | BrowserTargetConfig
   | A2ATargetConfig
   | CodexTargetConfig
-  | AcpTargetConfig;
+  | AcpTargetConfig
+  | ClaudeDesktopTargetConfig;
 
 export interface BridgeConfig {
+  /** Resolved by the config loader when loaded from a JSON file. */
+  configFilePath?: string;
   dataDir: string;
   targets: Record<string, BridgeTargetConfig>;
   ghCliPath?: string;
@@ -192,6 +201,7 @@ export interface HandoffEnvelopeV2 {
   }>;
   nonBindingHints?: string[];
   acceptanceCriteria: string[];
+  claudeDesign?: ClaudeDesignContract;
 }
 
 export interface ReportedCheck {
@@ -233,6 +243,7 @@ export interface ObservedResult {
   reconciledPrState: ReconciledPrState | "unknown";
   reconciledPrUrl?: string;
   verificationNotes?: string[];
+  claudeDesign?: ClaudeDesignObservedResult;
 }
 
 export type OrchestratorAction =
@@ -293,6 +304,9 @@ export interface SessionRecord {
   remoteSessionKey?: string;
   remoteSessionId?: string;
   remoteSessionUrl?: string;
+  targetFingerprint?: string;
+  requestFingerprint?: string;
+  existingSession?: ExistingSessionBinding;
   worktreeName?: string;
   lifecycleStatus: LifecycleStatus;
   /** Legacy input field. Stored sessions always return null. */

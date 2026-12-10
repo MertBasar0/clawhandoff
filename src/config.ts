@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -191,7 +191,26 @@ const AcpTargetSchema = z
     message: "Specify either a built-in ACP agent preset (e.g. 'claude', 'gemini', 'cursor') or an explicit command.",
   });
 
+const ClaudeDesktopTargetSchema = z
+  .object({
+    transport: z.literal("desktop"),
+    provider: z.literal("claude"),
+    targetId: z.string().min(1),
+    allowedSessionIds: z.array(z.string().min(1).max(200)).min(1).max(128),
+    sessionDirectory: z.string().min(1),
+    transcriptDirectories: z.array(z.string().min(1)).min(1).max(32),
+    executable: z.string().min(1),
+    executableArgs: z.array(z.string().min(1)).max(32).optional(),
+    executableSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    controlDirectory: z.string().min(1).optional(),
+    allowedWorkspaces: z.array(z.string().min(1)).max(32).optional(),
+    senderTimeoutMs: z.number().int().min(1_000).max(120_000).optional(),
+    rpcTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
+  })
+  .strict();
+
 const BridgeTargetSchema: z.ZodType<BridgeTargetConfig, z.ZodTypeDef, unknown> = z.union([
+  ClaudeDesktopTargetSchema,
   BrowserTargetSchema,
   A2ATargetSchema,
   CodexTargetSchema,
@@ -247,6 +266,7 @@ export function loadBridgeConfig(explicitConfigPath?: string): BridgeConfig {
       );
     }
     return {
+      configFilePath: realpathSync(configPath),
       dataDir: parsed.data.dataDir ?? defaultDataDir,
       ghCliPath: parsed.data.ghCliPath ?? process.env.CLAWHANDOFF_GH_CLI,
       git: parsed.data.git,
