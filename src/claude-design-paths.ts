@@ -3,7 +3,12 @@ import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, rea
 import { basename, extname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BridgeError } from "./types.js";
-import type { ClaudeDesignFileSpec, DesignFileKind, NormalizedDesignFile } from "./claude-design-types.js";
+import type {
+  ClaudeDesignFileSpec,
+  DesignFileKind,
+  NormalizedDesignFile,
+  NormalizedDesignOutputTarget,
+} from "./claude-design-types.js";
 
 const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
 const MSYS_DRIVE_RE = /^\/\/?([a-zA-Z])\/(.*)$/;
@@ -116,6 +121,107 @@ export function sameCanonicalPath(a: string, b: string, workspaceRoot?: string):
   } catch {
     return false;
   }
+}
+
+/**
+ * Checks whether canonical `candidateKey` equals or resides inside canonical `rootKey`.
+ * Operates strictly on normalized `win:` / `posix:` match keys without path-prefix false matches.
+ */
+export function isCanonicalPathWithin(candidateKey: string, rootKey: string): boolean {
+  if (candidateKey.startsWith("win:") && rootKey.startsWith("win:")) {
+    const cand = candidateKey.slice(4);
+    const root = rootKey.slice(4);
+    if (cand === root) return true;
+    const prefix = root.endsWith("\\") ? root : `${root}\\`;
+    return cand.startsWith(prefix);
+  }
+  if (candidateKey.startsWith("posix:") && rootKey.startsWith("posix:")) {
+    const cand = candidateKey.slice(6);
+    const root = rootKey.slice(6);
+    if (cand === root) return true;
+    const prefix = root === "/" || root.endsWith("/") ? root : `${root}/`;
+    return cand.startsWith(prefix);
+  }
+  return false;
+}
+
+/**
+ * Checks whether canonical `candidateKey` is strictly inside canonical directory `dirKey`
+ * (never equal to the directory itself).
+ */
+export function isStrictlyWithinCanonicalDir(candidateKey: string, dirKey: string): boolean {
+  return candidateKey !== dirKey && isCanonicalPathWithin(candidateKey, dirKey);
+}
+
+/**
+ * Normalizes explicit task-associated output file paths and requires every target file to live
+ * strictly inside `workspaceRoot`.
+ */
+export function normalizeDesignOutputFiles(
+  paths: ReadonlyArray<string>,
+  workspaceRoot: string,
+): NormalizedDesignOutputTarget[] {
+  const rootNorm = normalizeDesignPath(workspaceRoot);
+  const result: NormalizedDesignOutputTarget[] = [];
+  const seen = new Set<string>();
+  for (const raw of paths) {
+    const norm = normalizeDesignPath(raw, workspaceRoot);
+    if (!isStrictlyWithinCanonicalDir(norm.matchKey, rootNorm.matchKey)) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `Declared outputFile "${raw}" (${norm.canonicalPath}) must be a file inside workspaceRoot "${rootNorm.canonicalPath}".`,
+      );
+    }
+    if (seen.has(norm.matchKey)) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `Duplicate outputFile in task contract: "${raw}" (${norm.canonicalPath}).`,
+      );
+    }
+    seen.add(norm.matchKey);
+    result.push({
+      requestedPath: raw,
+      canonicalPath: norm.canonicalPath,
+      matchKey: norm.matchKey,
+    });
+  }
+  return result;
+}
+
+/**
+ * Normalizes dedicated design-output directories and requires every directory to be a proper
+ * subdirectory of `workspaceRoot` (never outside workspaceRoot, and never workspaceRoot itself
+ * so unrelated workspace files like `notes/status.txt` cannot be treated as design outputs).
+ */
+export function normalizeDesignOutputDirectories(
+  dirs: ReadonlyArray<string>,
+  workspaceRoot: string,
+): NormalizedDesignOutputTarget[] {
+  const rootNorm = normalizeDesignPath(workspaceRoot);
+  const result: NormalizedDesignOutputTarget[] = [];
+  const seen = new Set<string>();
+  for (const raw of dirs) {
+    const norm = normalizeDesignPath(raw, workspaceRoot);
+    if (!isStrictlyWithinCanonicalDir(norm.matchKey, rootNorm.matchKey)) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `Declared outputDirectory "${raw}" (${norm.canonicalPath}) must be a dedicated subdirectory strictly inside workspaceRoot "${rootNorm.canonicalPath}".`,
+      );
+    }
+    if (seen.has(norm.matchKey)) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        `Duplicate outputDirectory in task contract: "${raw}" (${norm.canonicalPath}).`,
+      );
+    }
+    seen.add(norm.matchKey);
+    result.push({
+      requestedPath: raw,
+      canonicalPath: norm.canonicalPath,
+      matchKey: norm.matchKey,
+    });
+  }
+  return result;
 }
 
 export function inferDesignFileKind(

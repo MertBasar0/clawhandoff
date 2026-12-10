@@ -54,6 +54,8 @@ const reason = z.enum([
   "provider_invalid_request",
   "provider_unavailable",
   "provider_connection",
+  "provider_tls_error",
+  "provider_request_timeout",
   "provider_client_version",
   "provider_response_limit",
   "provider_error_unclassified",
@@ -176,14 +178,16 @@ function providerReason(value: unknown): ClaudeSenderStopReason | undefined {
     case "api_error":
       return "provider_unavailable";
     case "connection_failed":
-    case "request_timeout":
-    case "stream_idle_timeout":
-    case "no_response":
+      return "provider_connection";
     case "tls_untrusted_ca":
     case "tls_cert_invalid":
     case "tls_cert_signature_failure":
     case "client_certificate":
-      return "provider_connection";
+      return "provider_tls_error";
+    case "request_timeout":
+    case "stream_idle_timeout":
+    case "no_response":
+      return "provider_request_timeout";
     case "claude_code_version_too_old":
     case "cli_version_too_old":
       return "provider_client_version";
@@ -220,6 +224,17 @@ function structuredReason(event: Record<string, unknown>): ClaudeSenderStopReaso
 function sendFailureReason(result: Record<string, unknown>): ClaudeSenderStopReason {
   for (const key of ["error_code", "code", "reason", "error"]) {
     const val = result[key];
+    if (
+      val === "tls_untrusted_ca" ||
+      val === "tls_cert_invalid" ||
+      val === "tls_cert_signature_failure" ||
+      val === "client_certificate"
+    ) {
+      return "provider_tls_error";
+    }
+    if (val === "connection_failed") {
+      return "provider_connection";
+    }
     if (
       val === "timeout" ||
       val === "request_timeout" ||

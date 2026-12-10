@@ -219,6 +219,8 @@ export const ClaudeDesignTaskInputSchema = z
     files: z.array(DesignFileInputSchema).max(64).default([]),
     workspaceRoot: safeText(1, 1_024).optional(),
     acceptanceCriteria: z.array(safeText(1, 1_000)).max(30).optional(),
+    outputFiles: z.array(safeText(1, 1_024)).max(32).optional(),
+    outputDirectories: z.array(safeText(1, 1_024)).max(16).optional(),
   })
   .strict();
 
@@ -230,6 +232,8 @@ export const StartExistingHandoffInputSchema = z
     envelope: HandoffEnvelopeV2Schema.optional(),
     files: z.array(DesignFileInputSchema).max(64).optional(),
     workspaceRoot: safeText(1, 1_024).optional(),
+    outputFiles: z.array(safeText(1, 1_024)).max(32).optional(),
+    outputDirectories: z.array(safeText(1, 1_024)).max(16).optional(),
     waitBudgetMs: WaitBudgetMsSchema.optional(),
   })
   .strict()

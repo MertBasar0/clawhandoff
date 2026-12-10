@@ -8,6 +8,8 @@ import {
   discoverMetadataFiles,
   locateTranscriptFile,
   normalizeDesignFiles,
+  normalizeDesignOutputDirectories,
+  normalizeDesignOutputFiles,
   sameCanonicalPath,
 } from "./claude-design-paths.js";
 import {
@@ -97,6 +99,28 @@ interface BrowserPublicationCheck {
   foreign?: string;
 }
 
+interface IncomingDesignRequestSpec {
+  targetId: string;
+  targetFp: string;
+  selector: ExistingSessionSelector;
+  requestId: string;
+  taskTitle?: string;
+  brief: string;
+  rawFiles: ReadonlyArray<string | { path: string; kind?: "brief" | "html" | "image" | "file"; label?: string }>;
+  requestedWorkspaceRoot?: string;
+  acceptanceCriteria: string[];
+  rawOutputFiles: string[];
+  rawOutputDirectories: string[];
+  envelope?: Record<string, unknown>;
+}
+
+interface InFlightDesignStart {
+  incoming: IncomingDesignRequestSpec;
+  resolvedContract?: ClaudeDesignContract;
+  handoffId?: string;
+  promise: Promise<HandoffResultEnvelopeV2>;
+}
+
 interface DirectiveOverride {
   action: OrchestratorAction;
   reason: string;
@@ -126,10 +150,7 @@ export class BridgeService {
   private readonly codexClients = new Map<string, CodexAppServerClient>();
   private readonly acpClients = new Map<string, AcpSessionClient>();
   private readonly inFlightMutations = new Set<string>();
-  private readonly inFlightStarts = new Map<
-    string,
-    { fingerprint: string; promise: Promise<HandoffResultEnvelopeV2> }
-  >();
+  private readonly inFlightStarts = new Map<string, InFlightDesignStart>();
 
   constructor(config: BridgeConfig) {
     this.config = config;
@@ -678,22 +699,99 @@ export class BridgeService {
     });
   }
 
-  private assertExistingDesignRequestMatches(
-    existing: SessionRecord,
-    targetId: string,
-    targetFp: string,
-    selector: ExistingSessionSelector,
-    brief: string,
-    rawFiles: ReadonlyArray<string | { path: string; kind?: "brief" | "html" | "image" | "file"; label?: string }>,
-    workspaceRoot?: string,
+  private assertDesignFilesAndOutputsMatch(
+    requestId: string,
+    expectedRoot: string,
+    expectedFiles: ReadonlyArray<{ matchKey: string; kind: string; label?: string }>,
+    expectedCriteria: ReadonlyArray<string>,
+    expectedOutputFiles: ReadonlyArray<{ matchKey: string }>,
+    expectedOutputDirs: ReadonlyArray<{ matchKey: string }>,
+    incoming: IncomingDesignRequestSpec,
   ): void {
-    const bound = existing.envelope.claudeDesign;
-    if (!bound || existing.targetId !== targetId || (existing.targetFingerprint && existing.targetFingerprint !== targetFp)) {
+    const normalizedIncomingFiles = normalizeDesignFiles(incoming.rawFiles, expectedRoot);
+    const sameFiles =
+      normalizedIncomingFiles.length === expectedFiles.length &&
+      normalizedIncomingFiles.every(
+        (f, i) =>
+          f.matchKey === expectedFiles[i]!.matchKey &&
+          f.kind === expectedFiles[i]!.kind &&
+          (f.label ?? "") === (expectedFiles[i]!.label ?? ""),
+      );
+    if (!sameFiles) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${requestId}" already exists with a different file list, kind, or file label.`,
+      );
+    }
+
+    const sameCriteria =
+      incoming.acceptanceCriteria.length === expectedCriteria.length &&
+      incoming.acceptanceCriteria.every((c, i) => c === expectedCriteria[i]);
+    if (!sameCriteria) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${requestId}" already exists with different acceptanceCriteria.`,
+      );
+    }
+
+    const normalizedIncomingOutputFiles = normalizeDesignOutputFiles(
+      incoming.rawOutputFiles,
+      expectedRoot,
+    );
+    const sameOutputFiles =
+      normalizedIncomingOutputFiles.length === expectedOutputFiles.length &&
+      normalizedIncomingOutputFiles.every((o, i) => o.matchKey === expectedOutputFiles[i]!.matchKey);
+    if (!sameOutputFiles) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${requestId}" already exists with different outputFiles.`,
+      );
+    }
+
+    const normalizedIncomingOutputDirs = normalizeDesignOutputDirectories(
+      incoming.rawOutputDirectories,
+      expectedRoot,
+    );
+    const sameOutputDirs =
+      normalizedIncomingOutputDirs.length === expectedOutputDirs.length &&
+      normalizedIncomingOutputDirs.every((d, i) => d.matchKey === expectedOutputDirs[i]!.matchKey);
+    if (!sameOutputDirs) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${requestId}" already exists with different outputDirectories.`,
+      );
+    }
+  }
+
+  private assertDesignContractMatches(
+    existing: {
+      handoffId: string;
+      requestId: string;
+      targetId: string;
+      targetFingerprint?: string;
+      bound?: ClaudeDesignContract;
+    },
+    incoming: IncomingDesignRequestSpec,
+  ): void {
+    const bound = existing.bound;
+    if (
+      !bound ||
+      existing.targetId !== incoming.targetId ||
+      (existing.targetFingerprint && existing.targetFingerprint !== incoming.targetFp)
+    ) {
       throw new BridgeError(
         "INVALID_CONTRACT_CONFLICT",
         `requestId "${existing.requestId}" already belongs to a different target or contract; refusing to retarget.`,
       );
     }
+    if (bound.contractVersion !== 2 || !Array.isArray(bound.acceptanceCriteria)) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" belongs to an earlier persisted delivery (${existing.handoffId}) that lacks full prompt-contract fields required for safe equality verification. Refusing to map a new request onto it.`,
+        `Inspect or observe the original delivery directly via bridge_handoff_attach({ handoffId: "${existing.handoffId}" }) or clawhandoff handoff-attach --handoff-id ${existing.handoffId}.`,
+      );
+    }
+    const selector = incoming.selector;
     if (selector.sessionId && selector.sessionId.toLowerCase() !== bound.desktopSessionId.toLowerCase()) {
       throw new BridgeError(
         "INVALID_CONTRACT_CONFLICT",
@@ -718,27 +816,180 @@ export class BridgeService {
         `requestId "${existing.requestId}" is already bound to workspace "${bound.expectedCwd}", not "${selector.expectedCwd}".`,
       );
     }
-    if (brief !== bound.brief) {
+    if (
+      selector.expectedParentSessionId !== undefined &&
+      selector.expectedParentSessionId !== bound.parentSessionId
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" is already bound to a different parent session.`,
+      );
+    }
+    if (
+      selector.expectedRootSessionId !== undefined &&
+      selector.expectedRootSessionId !== bound.rootSessionId
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" is already bound to a different root session.`,
+      );
+    }
+    if (
+      incoming.requestedWorkspaceRoot &&
+      !sameCanonicalPath(incoming.requestedWorkspaceRoot, bound.workspaceRoot)
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" is already bound to workspaceRoot "${bound.workspaceRoot}", not "${incoming.requestedWorkspaceRoot}".`,
+      );
+    }
+    if ((incoming.taskTitle ?? "") !== (bound.taskTitle ?? "")) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" already exists with a different task title.`,
+      );
+    }
+    if (incoming.brief !== bound.brief) {
       throw new BridgeError(
         "INVALID_CONTRACT_CONFLICT",
         `requestId "${existing.requestId}" already exists with a different brief/content.`,
       );
     }
-    const effectiveRoot = workspaceRoot ?? bound.workspaceRoot;
-    const normalizedIncoming = normalizeDesignFiles(rawFiles, effectiveRoot);
-    const sameFiles =
-      normalizedIncoming.length === bound.files.length &&
-      normalizedIncoming.every(
-        (f, i) =>
-          f.matchKey === bound.files[i]!.matchKey &&
-          f.kind === bound.files[i]!.kind,
+    this.assertDesignFilesAndOutputsMatch(
+      existing.requestId,
+      bound.workspaceRoot,
+      bound.files,
+      bound.acceptanceCriteria,
+      bound.outputFiles ?? [],
+      bound.outputDirectories ?? [],
+      incoming,
+    );
+  }
+
+  private assertInFlightDesignRequestMatches(
+    active: InFlightDesignStart,
+    incoming: IncomingDesignRequestSpec,
+  ): void {
+    if (active.resolvedContract) {
+      this.assertDesignContractMatches(
+        {
+          handoffId: active.handoffId ?? "(in-flight)",
+          requestId: incoming.requestId,
+          targetId: active.incoming.targetId,
+          targetFingerprint: active.incoming.targetFp,
+          bound: active.resolvedContract,
+        },
+        incoming,
       );
-    if (!sameFiles) {
+      return;
+    }
+
+    const first = active.incoming;
+    if (first.targetId !== incoming.targetId || first.targetFp !== incoming.targetFp) {
       throw new BridgeError(
         "INVALID_CONTRACT_CONFLICT",
-        `requestId "${existing.requestId}" already exists with a different file list.`,
+        `Concurrent call with requestId "${incoming.requestId}" targets a different Claude target.`,
       );
     }
+    if (
+      (first.selector.sessionId?.toLowerCase() ?? "") !== (incoming.selector.sessionId?.toLowerCase() ?? "") ||
+      (first.selector.cliSessionId?.toLowerCase() ?? "") !== (incoming.selector.cliSessionId?.toLowerCase() ?? "") ||
+      (first.selector.title?.trim() ?? "") !== (incoming.selector.title?.trim() ?? "") ||
+      Boolean(first.selector.expectedCwd) !== Boolean(incoming.selector.expectedCwd) ||
+      (first.selector.expectedCwd &&
+        incoming.selector.expectedCwd &&
+        !sameCanonicalPath(first.selector.expectedCwd, incoming.selector.expectedCwd)) ||
+      first.selector.expectedParentSessionId !== incoming.selector.expectedParentSessionId ||
+      first.selector.expectedRootSessionId !== incoming.selector.expectedRootSessionId ||
+      first.selector.expectedRevision !== incoming.selector.expectedRevision
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Concurrent call with requestId "${incoming.requestId}" specifies a different target session selector.`,
+      );
+    }
+    if (
+      Boolean(first.requestedWorkspaceRoot) !== Boolean(incoming.requestedWorkspaceRoot) ||
+      (first.requestedWorkspaceRoot &&
+        incoming.requestedWorkspaceRoot &&
+        !sameCanonicalPath(first.requestedWorkspaceRoot, incoming.requestedWorkspaceRoot))
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Concurrent call with requestId "${incoming.requestId}" specifies a different workspaceRoot.`,
+      );
+    }
+    if ((first.taskTitle ?? "") !== (incoming.taskTitle ?? "")) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Concurrent call with requestId "${incoming.requestId}" specifies a different task title.`,
+      );
+    }
+    if (first.brief !== incoming.brief) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Concurrent call with requestId "${incoming.requestId}" carries a different brief/content.`,
+      );
+    }
+    const commonRoot =
+      first.requestedWorkspaceRoot ??
+      first.selector.expectedCwd ??
+      incoming.requestedWorkspaceRoot ??
+      incoming.selector.expectedCwd;
+    if (commonRoot) {
+      const expectedFiles = normalizeDesignFiles(first.rawFiles, commonRoot);
+      const expectedOutFiles = normalizeDesignOutputFiles(first.rawOutputFiles, commonRoot);
+      const expectedOutDirs = normalizeDesignOutputDirectories(first.rawOutputDirectories, commonRoot);
+      this.assertDesignFilesAndOutputsMatch(
+        incoming.requestId,
+        commonRoot,
+        expectedFiles,
+        first.acceptanceCriteria,
+        expectedOutFiles,
+        expectedOutDirs,
+        incoming,
+      );
+    } else {
+      const sameCriteria =
+        first.acceptanceCriteria.length === incoming.acceptanceCriteria.length &&
+        first.acceptanceCriteria.every((c, i) => c === incoming.acceptanceCriteria[i]);
+      const sameRawFiles =
+        first.rawFiles.length === incoming.rawFiles.length &&
+        JSON.stringify(first.rawFiles) === JSON.stringify(incoming.rawFiles);
+      const sameOutputs =
+        JSON.stringify(first.rawOutputFiles) === JSON.stringify(incoming.rawOutputFiles) &&
+        JSON.stringify(first.rawOutputDirectories) === JSON.stringify(incoming.rawOutputDirectories);
+      if (!sameCriteria || !sameRawFiles || !sameOutputs) {
+        throw new BridgeError(
+          "INVALID_CONTRACT_CONFLICT",
+          `Concurrent call with requestId "${incoming.requestId}" carries different files, file labels, acceptanceCriteria, or output targets.`,
+        );
+      }
+    }
+    if (
+      contractFingerprint(first.envelope ?? null) !== contractFingerprint(incoming.envelope ?? null)
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Concurrent call with requestId "${incoming.requestId}" carries a different envelope contract.`,
+      );
+    }
+  }
+
+  private assertExistingDesignRequestMatches(
+    existing: SessionRecord,
+    incoming: IncomingDesignRequestSpec,
+  ): void {
+    this.assertDesignContractMatches(
+      {
+        handoffId: existing.handoffId,
+        requestId: existing.requestId,
+        targetId: existing.targetId,
+        targetFingerprint: existing.targetFingerprint,
+        bound: existing.envelope.claudeDesign,
+      },
+      incoming,
+    );
   }
 
   /**
@@ -766,60 +1017,63 @@ export class BridgeService {
     const brief = params.designTask ? params.designTask.brief : params.envelope!.outcome;
     const rawFiles = params.designTask ? params.designTask.files : params.files ?? [];
     const requestedWorkspaceRoot = params.designTask?.workspaceRoot ?? params.workspaceRoot;
+    const acceptanceCriteria = params.designTask
+      ? (params.designTask.acceptanceCriteria ?? [])
+      : (params.envelope?.acceptanceCriteria ?? []);
+    const rawOutputFiles = params.designTask
+      ? (params.designTask.outputFiles ?? [])
+      : (params.outputFiles ?? []);
+    const rawOutputDirectories = params.designTask
+      ? (params.designTask.outputDirectories ?? [])
+      : (params.outputDirectories ?? []);
+    const taskTitle = params.designTask ? params.designTask.title : params.envelope?.title;
     const targetFp = targetFingerprint(target);
 
-    const callFp = contractFingerprint({
+    const incomingSpec: IncomingDesignRequestSpec = {
       targetId: params.targetId,
       targetFp,
-      existingSession: params.existingSession,
+      selector: params.existingSession,
       requestId,
+      ...(taskTitle !== undefined ? { taskTitle } : {}),
       brief,
       rawFiles,
-      workspaceRoot: requestedWorkspaceRoot,
-      envelope: params.envelope,
-    });
+      ...(requestedWorkspaceRoot !== undefined ? { requestedWorkspaceRoot } : {}),
+      acceptanceCriteria,
+      rawOutputFiles,
+      rawOutputDirectories,
+      ...(params.envelope ? { envelope: params.envelope as unknown as Record<string, unknown> } : {}),
+    };
 
     // Check in-process single-flight starts BEFORE SQLite so concurrent calls with the same
-    // requestId coalesce onto the single dispatch instead of racing into attachHandoff.
+    // requestId run the exact same prompt-contract equality check and coalesce onto one dispatch.
     const activeStart = this.inFlightStarts.get(requestId);
     if (activeStart) {
-      if (activeStart.fingerprint !== callFp) {
-        throw new BridgeError(
-          "INVALID_CONTRACT_CONFLICT",
-          `Concurrent call with requestId "${requestId}" carries a different target, brief, or file list.`,
-        );
-      }
+      this.assertInFlightDesignRequestMatches(activeStart, incomingSpec);
       return await activeStart.promise;
     }
 
     // Check already-persisted requestId immediately (strict conflict check before touching live provider).
     const persisted = this.store.getSessionByRequestId(requestId);
     if (persisted) {
-      this.assertExistingDesignRequestMatches(
-        persisted,
-        params.targetId,
-        targetFp,
-        params.existingSession,
-        brief,
-        rawFiles,
-        requestedWorkspaceRoot,
-      );
+      this.assertExistingDesignRequestMatches(persisted, incomingSpec);
       return await this.attachHandoff({
         handoffId: persisted.handoffId,
         waitBudgetMs: params.waitBudgetMs,
       });
     }
 
+    const entry: InFlightDesignStart = {
+      incoming: incomingSpec,
+      promise: undefined as unknown as Promise<HandoffResultEnvelopeV2>,
+    };
     const promise = this.startExistingHandoffSingleFlight({
       target,
-      targetFp,
-      requestId,
-      brief,
-      rawFiles,
-      requestedWorkspaceRoot,
+      incoming: incomingSpec,
+      inFlightEntry: entry,
       params,
     });
-    this.inFlightStarts.set(requestId, { fingerprint: callFp, promise });
+    entry.promise = promise;
+    this.inFlightStarts.set(requestId, entry);
     try {
       return await promise;
     } finally {
@@ -831,14 +1085,22 @@ export class BridgeService {
 
   private async startExistingHandoffSingleFlight(ctx: {
     target: ClaudeDesktopTargetConfig;
-    targetFp: string;
-    requestId: string;
-    brief: string;
-    rawFiles: ReadonlyArray<string | { path: string; kind?: "brief" | "html" | "image" | "file"; label?: string }>;
-    requestedWorkspaceRoot?: string;
+    incoming: IncomingDesignRequestSpec;
+    inFlightEntry: InFlightDesignStart;
     params: ReturnType<typeof StartExistingHandoffInputSchema.parse>;
   }): Promise<HandoffResultEnvelopeV2> {
-    const { target, targetFp, requestId, brief, rawFiles, requestedWorkspaceRoot, params } = ctx;
+    const { target, incoming, inFlightEntry, params } = ctx;
+    const {
+      targetFp,
+      requestId,
+      brief,
+      rawFiles,
+      requestedWorkspaceRoot,
+      acceptanceCriteria,
+      rawOutputFiles,
+      rawOutputDirectories,
+      taskTitle,
+    } = incoming;
 
     // Resolve and verify the exact allowlisted open Claude Desktop Code chat before creating intent.
     const resolved = readClaudeDesktopSession(target, params.existingSession);
@@ -865,19 +1127,30 @@ export class BridgeService {
 
     const workspaceRoot = requestedWorkspaceRoot ?? summary.cwd;
     const normalizedFiles = normalizeDesignFiles(rawFiles, workspaceRoot);
+    const normalizedOutputFiles = normalizeDesignOutputFiles(rawOutputFiles, workspaceRoot);
+    const normalizedOutputDirectories = normalizeDesignOutputDirectories(
+      rawOutputDirectories,
+      workspaceRoot,
+    );
 
     const designContract: ClaudeDesignContract = {
       kind: "claude_design",
+      contractVersion: 2,
       desktopSessionId: summary.sessionId,
       cliSessionId: summary.cliSessionId,
       chatTitle: summary.title,
       expectedCwd: summary.cwd,
       parentSessionId: summary.parentId,
       rootSessionId: summary.rootId,
+      ...(taskTitle !== undefined ? { taskTitle } : {}),
       brief,
       workspaceRoot,
       files: normalizedFiles,
+      acceptanceCriteria,
+      outputFiles: normalizedOutputFiles,
+      outputDirectories: normalizedOutputDirectories,
     };
+    inFlightEntry.resolvedContract = designContract;
 
     const envelope = params.envelope
       ? validateAndNormalizeEnvelope(
@@ -929,6 +1202,7 @@ export class BridgeService {
 
     const fullEnvelope = { ...envelope, claudeDesign: designContract };
     const handoffId = `hoff_${randomUUID()}`;
+    inFlightEntry.handoffId = handoffId;
     const turnId = `turn_${randomUUID()}`;
     const idempotencyKey = `idem_${randomUUID()}`;
     const now = new Date().toISOString();
@@ -938,7 +1212,9 @@ export class BridgeService {
       brief,
       workspaceRoot,
       files: normalizedFiles,
-      acceptanceCriteria: params.designTask?.acceptanceCriteria,
+      acceptanceCriteria,
+      outputFiles: normalizedOutputFiles,
+      outputDirectories: normalizedOutputDirectories,
     });
 
     const reqFp = contractFingerprint({
@@ -1002,15 +1278,7 @@ export class BridgeService {
       // Cross-process race on UNIQUE(request_id): verify contract equality and attach without resending.
       const winner = this.store.getSessionByRequestId(requestId);
       if (winner) {
-        this.assertExistingDesignRequestMatches(
-          winner,
-          params.targetId,
-          targetFp,
-          params.existingSession,
-          brief,
-          rawFiles,
-          requestedWorkspaceRoot,
-        );
+        this.assertExistingDesignRequestMatches(winner, incoming);
         return await this.attachHandoff({
           handoffId: winner.handoffId,
           waitBudgetMs: params.waitBudgetMs,
@@ -1193,6 +1461,7 @@ export class BridgeService {
       target.controlDirectory ?? join(this.config.dataDir, "claude-design", target.targetId);
 
     const req: ClaudeDesignSendRequest = {
+      ...(contract.contractVersion === 2 ? { contractVersion: 2 as const } : {}),
       requestId: session.requestId,
       handoffId,
       turnId,
@@ -1206,6 +1475,8 @@ export class BridgeService {
       promptText: turn.promptText,
       workspaceRoot: contract.workspaceRoot,
       files: contract.files,
+      ...(contract.outputFiles ? { outputFiles: contract.outputFiles } : {}),
+      ...(contract.outputDirectories ? { outputDirectories: contract.outputDirectories } : {}),
       controlDirectory,
       metadataFile,
       transcriptFile,

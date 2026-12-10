@@ -68,17 +68,32 @@ export interface NormalizedDesignFile {
   label?: string;
 }
 
+export interface NormalizedDesignOutputTarget {
+  requestedPath: string;
+  canonicalPath: string;
+  matchKey: string;
+}
+
 export interface ClaudeDesignContract {
   kind: "claude_design";
+  /** Contract schema version for strict idempotency comparison (v2 persists all prompt-shaping fields). */
+  contractVersion?: 2;
   desktopSessionId: string;
   cliSessionId: string;
   chatTitle: string;
   expectedCwd: string;
   parentSessionId: string | null;
   rootSessionId: string;
+  taskTitle?: string;
   brief: string;
   workspaceRoot: string;
   files: NormalizedDesignFile[];
+  /** Exact acceptance criteria embedded in the compiled task prompt (empty array when none specified). */
+  acceptanceCriteria?: string[];
+  /** Optional task-associated output files that qualify for `first_output`. */
+  outputFiles?: NormalizedDesignOutputTarget[];
+  /** Optional dedicated design-output directories whose writes qualify for `first_output`. */
+  outputDirectories?: NormalizedDesignOutputTarget[];
 }
 
 export interface ClaudeSessionSummary {
@@ -160,17 +175,29 @@ export interface DesignStartDecision {
   rationale?: string;
 }
 
+export interface IgnoredDesignWrite {
+  path: string;
+  toolName: string;
+  toolUseId: string;
+  callRowUuid: string;
+  resultRowUuid: string;
+  reason: "outside_workspace" | "not_task_output" | "failed_write";
+}
+
 export interface DesignStartEvidence {
   observed: boolean;
   basis?: "first_output" | "structured_design_decision" | "design_decision";
   rowUuid?: string;
   resultRowUuid?: string;
   turnId?: string;
+  receiverCliSessionId?: string;
+  receiverDesktopSessionId?: string;
   toolName?: string;
   toolUseId?: string;
   outputPath?: string;
   decisions?: DesignStartDecision[];
   excerpt?: string;
+  ignoredOutputs?: IgnoredDesignWrite[];
   reason: string;
 }
 
@@ -215,7 +242,10 @@ export type ClaudeDesignStage =
 
 export type ClaudeDeliveryDiagnosisCategory =
   | "local_pre_send_refusal"
+  | "sender_transport_error"
   | "provider_explicit_rejection"
+  | "observed_permission_refuse"
+  | "observed_permission_hold"
   | "observed_permission_mismatch"
   | "provider_reported_timeout"
   | "delivery_outcome_unknown"
@@ -223,9 +253,37 @@ export type ClaudeDeliveryDiagnosisCategory =
   | "receiver_turn_in_progress"
   | "completed";
 
+export interface SenderTransportStatus {
+  status:
+    | "ok"
+    | "local_refused"
+    | "transport_error"
+    | "tls_error"
+    | "provider_rejected"
+    | "sender_timeout"
+    | "unknown";
+  errorCode?: ClaudeSenderStop["reason"];
+  lastStage?: ClaudeSenderStop["lastStage"];
+  detail: string;
+}
+
+export interface ReceiverDeliveryOutcome {
+  status:
+    | "confirmed_unsent"
+    | "accepted_awaiting_receiver"
+    | "visible_in_receiver"
+    | "completed"
+    | "rejected_by_provider"
+    | "provider_reported_timeout"
+    | "uncertain";
+  detail: string;
+}
+
 export interface ClaudeDeliveryDiagnosis {
   category: ClaudeDeliveryDiagnosisCategory;
   summary: string;
+  senderTransport: SenderTransportStatus;
+  deliveryOutcome: ReceiverDeliveryOutcome;
   targetChat: {
     title: string;
     desktopSessionId: string;
@@ -236,7 +294,13 @@ export interface ClaudeDeliveryDiagnosis {
   };
   senderPermissionMode: "default";
   permissionAssessment: {
-    status: "compatible" | "observed_mismatch" | "possible_unconfirmed" | "unknown";
+    status:
+      | "compatible"
+      | "explicit_refuse"
+      | "explicit_hold"
+      | "default_mode_mismatch"
+      | "possible_unconfirmed"
+      | "unknown";
     detail: string;
   };
   observerWaitExpired: boolean;

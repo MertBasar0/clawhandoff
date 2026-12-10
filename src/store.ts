@@ -94,14 +94,25 @@ export class BridgeStore {
       enableForeignKeyConstraints: true,
       timeout: 5_000,
     });
-    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
-    this.db.exec(SCHEMA_SQL);
-    // Added after the first release. Older databases gain it in place; older bridges ignore it.
-    this.ensureColumn("handoff_turns", "browser_resend_claimed", "INTEGER NOT NULL DEFAULT 0");
-    this.ensureColumn("handoff_sessions", "target_fingerprint", "TEXT");
-    this.ensureColumn("handoff_sessions", "request_fingerprint", "TEXT");
-    this.ensureColumn("handoff_sessions", "existing_session_json", "TEXT");
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        this.db.exec("PRAGMA journal_mode = WAL;");
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/database is locked|SQLITE_BUSY/i.test(msg) || attempt === 4) throw err;
+      }
+    }
+    this.withTransaction(() => {
+      this.db.exec(SCHEMA_SQL);
+      // Added after the first release. Older databases gain it in place; older bridges ignore it.
+      this.ensureColumn("handoff_turns", "browser_resend_claimed", "INTEGER NOT NULL DEFAULT 0");
+      this.ensureColumn("handoff_sessions", "target_fingerprint", "TEXT");
+      this.ensureColumn("handoff_sessions", "request_fingerprint", "TEXT");
+      this.ensureColumn("handoff_sessions", "existing_session_json", "TEXT");
+    });
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {

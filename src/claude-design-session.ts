@@ -44,6 +44,9 @@ import type {
   ClaudeSessionSummary,
   ExistingSessionSelector,
   NormalizedDesignFile,
+  NormalizedDesignOutputTarget,
+  ReceiverDeliveryOutcome,
+  SenderTransportStatus,
 } from "./claude-design-types.js";
 import { BridgeError } from "./types.js";
 
@@ -675,6 +678,7 @@ export function readClaudeDesktopSession(
 }
 
 export interface ClaudeDesignSendRequest {
+  contractVersion?: 2;
   requestId: string;
   handoffId: string;
   turnId: string;
@@ -688,6 +692,8 @@ export interface ClaudeDesignSendRequest {
   promptText: string;
   workspaceRoot: string;
   files: NormalizedDesignFile[];
+  outputFiles?: NormalizedDesignOutputTarget[];
+  outputDirectories?: NormalizedDesignOutputTarget[];
   controlDirectory: string;
   metadataFile: string;
   transcriptFile: string;
@@ -701,6 +707,30 @@ function claimFingerprint(
   target: Pick<ClaudeDesktopTargetConfig, "executable" | "executableArgs" | "executableSha256" | "targetId">,
   req: ClaudeDesignSendRequest,
 ): string {
+  if (req.contractVersion === 2) {
+    return sha(
+      JSON.stringify([
+        2,
+        target.targetId,
+        target.executable,
+        target.executableArgs ?? [],
+        target.executableSha256 ?? null,
+        req.requestId,
+        req.handoffId,
+        req.turnId,
+        req.desktopSessionId,
+        req.cliSessionId,
+        req.title,
+        normalizeDesignPath(req.expectedCwd).matchKey,
+        req.parentSessionId,
+        req.rootSessionId,
+        req.promptText,
+        req.files.map((f) => [f.matchKey, f.kind, f.label ?? ""]),
+        (req.outputFiles ?? []).map((o) => o.matchKey),
+        (req.outputDirectories ?? []).map((d) => d.matchKey),
+      ]),
+    );
+  }
   return sha(
     JSON.stringify([
       target.targetId,
@@ -1132,12 +1162,77 @@ const PROVIDER_EXPLICIT_REJECT_REASONS = new Set<ClaudeSenderStopReason>([
   "provider_response_limit",
 ]);
 
+/** Only an explicit provider-reported delivery timeout for THIS SendMessage dispatch qualifies. */
 const PROVIDER_TIMEOUT_REASONS = new Set<ClaudeSenderStopReason>([
   "provider_send_timeout",
-  "provider_connection",
 ]);
 
+/** Sender transport, TLS, and API-request timeouts are reported separately from delivery timeout. */
+const SENDER_TRANSPORT_ERROR_REASONS = new Set<ClaudeSenderStopReason>([
+  "provider_connection",
+  "provider_tls_error",
+  "provider_request_timeout",
+]);
+
+function classifySenderTransportFromStop(stopInfo: ClaudeSenderStop): SenderTransportStatus {
+  if (stopInfo.reason === "provider_tls_error") {
+    return {
+      status: "tls_error",
+      errorCode: stopInfo.reason,
+      lastStage: stopInfo.lastStage,
+      detail: `Sender TLS certificate verification failed [${stopInfo.lastStage}/${stopInfo.reason}].`,
+    };
+  }
+  if (stopInfo.reason === "provider_connection") {
+    return {
+      status: "transport_error",
+      errorCode: stopInfo.reason,
+      lastStage: stopInfo.lastStage,
+      detail: `Sender transport connection failed [${stopInfo.lastStage}/${stopInfo.reason}].`,
+    };
+  }
+  if (stopInfo.reason === "provider_request_timeout") {
+    return {
+      status: "sender_timeout",
+      errorCode: stopInfo.reason,
+      lastStage: stopInfo.lastStage,
+      detail: `Sender API request timed out [${stopInfo.lastStage}/${stopInfo.reason}].`,
+    };
+  }
+  if (stopInfo.reason === "provider_send_timeout") {
+    return {
+      status: "sender_timeout",
+      errorCode: stopInfo.reason,
+      lastStage: stopInfo.lastStage,
+      detail: `Provider explicitly reported a SendMessage delivery timeout [${stopInfo.lastStage}/${stopInfo.reason}].`,
+    };
+  }
+  if (PROVIDER_EXPLICIT_REJECT_REASONS.has(stopInfo.reason)) {
+    return {
+      status: "provider_rejected",
+      errorCode: stopInfo.reason,
+      lastStage: stopInfo.lastStage,
+      detail: `Provider explicitly rejected the sender request [${stopInfo.lastStage}/${stopInfo.reason}].`,
+    };
+  }
+  if (LOCAL_PRE_SEND_STOP_REASONS.has(stopInfo.reason)) {
+    return {
+      status: "local_refused",
+      errorCode: stopInfo.reason,
+      lastStage: stopInfo.lastStage,
+      detail: `Local pre-send gate refused dispatch [${stopInfo.lastStage}/${stopInfo.reason}].`,
+    };
+  }
+  return {
+    status: "unknown",
+    errorCode: stopInfo.reason,
+    lastStage: stopInfo.lastStage,
+    detail: `Sender exited without confirmed receipt [${stopInfo.lastStage}/${stopInfo.reason}].`,
+  };
+}
+
 function assessPermissionCompatibility(
+  targetTitle: string,
   targetPermissionMode: string,
   inboundPolicy: "accept" | "hold" | "refuse" | "unset",
   requestVisible: boolean,
@@ -1145,38 +1240,37 @@ function assessPermissionCompatibility(
 ): ClaudeDeliveryDiagnosis["permissionAssessment"] {
   if (inboundPolicy === "refuse") {
     return {
-      status: "observed_mismatch",
-      detail: `Observed crossSessionInbound="refuse" on target chat (permissionMode="${targetPermissionMode}"); Claude Code drops inbound peer messages under refuse.`,
+      status: "explicit_refuse",
+      detail: `Observed explicit crossSessionInbound="refuse" on target chat "${targetTitle}" (permissionMode="${targetPermissionMode}"). Claude Code drops inbound cross-session messages when refuse applies.`,
     };
   }
   if (inboundPolicy === "hold") {
     return {
-      status: "observed_mismatch",
-      detail: `Observed crossSessionInbound="hold" on target chat (permissionMode="${targetPermissionMode}"); inbound peer messages wait for explicit approval in that chat.`,
+      status: "explicit_hold",
+      detail: `Observed explicit crossSessionInbound="hold" on target chat "${targetTitle}" (permissionMode="${targetPermissionMode}"). Claude Code holds inbound peer messages without delivering them; Claude Desktop cannot show an interactive approval dialog.`,
     };
   }
   if (inboundPolicy === "unset" && targetPermissionMode === "bypassPermissions") {
     return {
-      status: "observed_mismatch",
-      detail:
-        'Observed permission mismatch: sender runs in prompting ("default") mode while target runs in "bypassPermissions" with no explicit crossSessionInbound override. Claude Code holds cross-mode inbound messages by default until approved in the target chat.',
+      status: "default_mode_mismatch",
+      detail: `Observed default permission-mode class mismatch on target chat "${targetTitle}": sender uses prompting ("default") mode while target runs in "bypassPermissions" with crossSessionInbound unset. Claude Code holds cross-mode inbound messages by default, and Claude Desktop cannot display an interactive approval dialog (held messages wait until dialogExpiry unless that chat's permission-mode class changes).`,
     };
   }
   if (requestVisible) {
     return {
       status: "compatible",
-      detail: `Target chat (permissionMode="${targetPermissionMode}", inboundPolicy="${inboundPolicy}") accepted the prompting peer message.`,
+      detail: `Target chat "${targetTitle}" (permissionMode="${targetPermissionMode}", inboundPolicy="${inboundPolicy}") accepted the prompting peer message.`,
     };
   }
   if (senderAccepted) {
     return {
       status: "possible_unconfirmed",
-      detail: `No mismatch observed in target metadata/project settings (permissionMode="${targetPermissionMode}", inboundPolicy="${inboundPolicy}"), though user-level or managed Claude crossSessionInbound settings could still hold the message without confirming a drop.`,
+      detail: `No mismatch observed in target metadata or project settings for "${targetTitle}" (permissionMode="${targetPermissionMode}", inboundPolicy="${inboundPolicy}"). Delivery is still unverified; user-level or managed settings could hold the message, and neither refusal nor drop is assumed.`,
     };
   }
   return {
     status: "unknown",
-    detail: `Target permissionMode="${targetPermissionMode}", inboundPolicy="${inboundPolicy}".`,
+    detail: `Target chat "${targetTitle}" permissionMode="${targetPermissionMode}", inboundPolicy="${inboundPolicy}".`,
   };
 }
 
@@ -1256,6 +1350,14 @@ export function buildLocalPreSendRefusalObservation(params: {
     diagnosis: {
       category: "local_pre_send_refusal",
       summary: params.reason,
+      senderTransport: {
+        status: "local_refused",
+        detail: params.reason,
+      },
+      deliveryOutcome: {
+        status: "confirmed_unsent",
+        detail: "Local pre-send verification refused dispatch before any message was sent.",
+      },
       targetChat: {
         title: params.target.title,
         desktopSessionId: params.target.desktopSessionId,
@@ -1265,12 +1367,18 @@ export function buildLocalPreSendRefusalObservation(params: {
         inboundPolicy,
       },
       senderPermissionMode: "default",
-      permissionAssessment: assessPermissionCompatibility(permissionMode, inboundPolicy, false, false),
+      permissionAssessment: assessPermissionCompatibility(
+        params.target.title,
+        permissionMode,
+        inboundPolicy,
+        false,
+        false,
+      ),
       observerWaitExpired: false,
       providerDroppedAssumed: false,
       operatorAction:
         params.operatorAction ??
-        `Verify the target Claude Desktop chat "${params.target.title}" (sessionId=${params.target.desktopSessionId}, cliSessionId=${params.target.cliSessionId}, cwd=${params.target.cwd}) and start a new request once ready.`,
+        `Verify target Claude Desktop chat "${params.target.title}" (sessionId=${params.target.desktopSessionId}, cliSessionId=${params.target.cliSessionId}, cwd=${params.target.cwd}) and start a new request once ready.`,
       reattachCommand,
       reattachMcpTool: {
         tool: "bridge_handoff_attach",
@@ -1346,6 +1454,14 @@ export async function observeClaudeDesignTask(
           category: "delivery_outcome_unknown",
           summary:
             "Dispatch state is uncertain and no native sender claim exists. Inspect the target chat before starting a new request; re-attaching will not resend.",
+          senderTransport: {
+            status: "unknown",
+            detail: "No native sender claim file exists for this turn.",
+          },
+          deliveryOutcome: {
+            status: "uncertain",
+            detail: "Delivery outcome cannot be proven without a native sender claim or transcript row.",
+          },
           targetChat: {
             title: req.title,
             desktopSessionId: req.desktopSessionId,
@@ -1359,7 +1475,7 @@ export async function observeClaudeDesignTask(
           },
           observerWaitExpired,
           providerDroppedAssumed: false,
-          operatorAction: `Open Claude Desktop chat "${req.title}" (cliSessionId=${req.cliSessionId}) to verify whether the message arrived, or re-attach to re-check without resending.`,
+          operatorAction: `Inspect Claude Desktop chat "${req.title}" (sessionId=${req.desktopSessionId}, cliSessionId=${req.cliSessionId}, cwd=${req.expectedCwd}) to verify whether the message arrived. Do not resend automatically; re-attach with ${reattachCommand}.`,
           reattachCommand,
           reattachMcpTool: {
             tool: "bridge_handoff_attach",
@@ -1452,6 +1568,8 @@ export async function observeClaudeDesignTask(
     expectedMessageId: sentRaw?.providerMessageId,
     workspaceRoot: req.workspaceRoot,
     trackedFiles: req.files,
+    outputFiles: req.outputFiles,
+    outputDirectories: req.outputDirectories,
     completedTurnsBefore: claim.receiver.completedTurns,
     metadataAfter: metaAfter,
   });
@@ -1537,8 +1655,10 @@ export async function observeClaudeDesignTask(
     else missingEvidence.push("turn_not_closed_with_clean_stop_and_desktop_commit");
   }
 
+  const effectivePermissionMode = turnAnalysis.receiverPermissionMode ?? currentPermissionMode;
   const permissionAssessment = assessPermissionCompatibility(
-    turnAnalysis.receiverPermissionMode ?? currentPermissionMode,
+    req.title,
+    effectivePermissionMode,
     currentInboundPolicy,
     turnAnalysis.requestVisible,
     senderAcceptedObserved,
@@ -1549,8 +1669,15 @@ export async function observeClaudeDesignTask(
     desktopSessionId: req.desktopSessionId,
     cliSessionId: req.cliSessionId,
     cwd: req.expectedCwd,
-    permissionMode: turnAnalysis.receiverPermissionMode ?? currentPermissionMode,
+    permissionMode: effectivePermissionMode,
     inboundPolicy: currentInboundPolicy,
+  };
+  const targetChatTag = `"${req.title}" (sessionId=${req.desktopSessionId}, cliSessionId=${req.cliSessionId}, cwd=${req.expectedCwd})`;
+  const okSenderTransport: SenderTransportStatus = {
+    status: "ok",
+    detail: sentRaw
+      ? `Sender dispatched SendMessage and received acceptance receipt ${sentRaw.providerMessageId}.`
+      : "Request delivery corroborated directly from the target receiver transcript.",
   };
 
   // Classify state and diagnosis across all required distinct failure/wait modes.
@@ -1560,16 +1687,26 @@ export async function observeClaudeDesignTask(
   if (transcriptIntegrityError || turnAnalysis.ambiguous) {
     state = "uncertain";
     const summary = transcriptIntegrityError ?? turnAnalysis.ambiguousReason ?? "Transcript verification is ambiguous.";
+    const senderTransport: SenderTransportStatus = senderAcceptedObserved
+      ? okSenderTransport
+      : stopInfo
+        ? classifySenderTransportFromStop(stopInfo)
+        : { status: "unknown", detail: "Sender transport state is unconfirmed." };
     diagnosis = {
       category: "delivery_outcome_unknown",
       summary,
+      senderTransport,
+      deliveryOutcome: {
+        status: "uncertain",
+        detail: summary,
+      },
       targetChat: targetChatInfo,
       senderPermissionMode: "default",
       permissionAssessment,
       observerWaitExpired,
       providerDroppedAssumed: false,
       ...(stopInfo ? { providerStop: stopInfo } : {}),
-      operatorAction: `Inspect Claude Desktop chat "${req.title}" (cliSessionId=${req.cliSessionId}) manually. Do not resend automatically; re-attach with ${reattachCommand}.`,
+      operatorAction: `Inspect Claude Desktop chat ${targetChatTag} directly. Do not resend automatically; keep observing via ${reattachCommand}.`,
       reattachCommand,
       reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
     };
@@ -1578,10 +1715,15 @@ export async function observeClaudeDesignTask(
     const filePart = `${turnAnalysis.filesOpened.verifiedCount}/${turnAnalysis.filesOpened.totalCount} tracked files verified`;
     const designPart = turnAnalysis.designStarted.observed
       ? `design started (${turnAnalysis.designStarted.basis})`
-      : "design start NOT yet evidenced (only acknowledgment/reads observed)";
+      : "design start NOT yet evidenced (only acknowledgment, reads, indecision, or unrelated writes observed)";
     diagnosis = {
       category: "completed",
       summary: `Receiver turn closed cleanly in "${req.title}": ${filePart}; ${designPart}.`,
+      senderTransport: okSenderTransport,
+      deliveryOutcome: {
+        status: "completed",
+        detail: `Receiver turn ${turnAnalysis.turnId ?? "unknown"} closed cleanly in ${targetChatTag}.`,
+      },
       targetChat: targetChatInfo,
       senderPermissionMode: "default",
       permissionAssessment,
@@ -1593,16 +1735,22 @@ export async function observeClaudeDesignTask(
     };
   } else if (turnAnalysis.requestVisible && turnAnalysis.turnInterrupted) {
     state = "failed";
+    const interruption = turnAnalysis.interruptionReason ?? "Receiver turn was interrupted before completion.";
     diagnosis = {
       category: "delivery_outcome_unknown",
-      summary: turnAnalysis.interruptionReason ?? "Receiver turn was interrupted before completion.",
+      summary: interruption,
+      senderTransport: okSenderTransport,
+      deliveryOutcome: {
+        status: "visible_in_receiver",
+        detail: `Message arrived in ${targetChatTag}, but the receiver turn was interrupted before clean completion.`,
+      },
       targetChat: targetChatInfo,
       senderPermissionMode: "default",
       permissionAssessment,
       observerWaitExpired,
       providerDroppedAssumed: false,
       ...(stopInfo ? { providerStop: stopInfo } : {}),
-      operatorAction: `Open Claude Desktop chat "${req.title}" (cliSessionId=${req.cliSessionId}) to inspect the interrupted turn. Re-attach with ${reattachCommand} without resending.`,
+      operatorAction: `Inspect Claude Desktop chat ${targetChatTag} for the interrupted turn. Do not resend automatically; re-attach with ${reattachCommand}.`,
       reattachCommand,
       reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
     };
@@ -1611,66 +1759,83 @@ export async function observeClaudeDesignTask(
     const filePart = `${turnAnalysis.filesOpened.verifiedCount}/${turnAnalysis.filesOpened.totalCount} files opened`;
     const designPart = turnAnalysis.designStarted.observed
       ? `design started (${turnAnalysis.designStarted.basis})`
-      : "awaiting concrete design decision or first output";
+      : "awaiting concrete design decision or verified task-associated output";
     diagnosis = {
       category: "receiver_turn_in_progress",
       summary: `Request is visible in "${req.title}" (turn in progress): ${filePart}; ${designPart}; awaiting clean turn closure.`,
+      senderTransport: okSenderTransport,
+      deliveryOutcome: {
+        status: "visible_in_receiver",
+        detail: `Request is visible in ${targetChatTag} (turn ${turnAnalysis.turnId ?? "unknown"}); awaiting clean closure.`,
+      },
       targetChat: targetChatInfo,
       senderPermissionMode: "default",
       permissionAssessment,
       observerWaitExpired,
       providerDroppedAssumed: false,
       ...(stopInfo ? { providerStop: stopInfo } : {}),
-      operatorAction: `No resend needed. Continue working and re-attach later via ${reattachCommand}.`,
+      operatorAction: `No resend needed for ${targetChatTag}. Continue observing via ${reattachCommand}.`,
       reattachCommand,
       reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
     };
   } else if (isFencedPregrantRefusal) {
-    // Distinguish explicit provider rejection/timeout BEFORE SendMessage grant vs local pre-send refusal.
+    // Dispatch was fenced BEFORE SendMessage grant: proven 0 messages sent!
+    const confirmedUnsent: ReceiverDeliveryOutcome = {
+      status: "confirmed_unsent",
+      detail: "Exclusive pre-grant fence sealed before SendMessage; zero messages were sent to the receiver.",
+    };
     if (stopInfo && PROVIDER_EXPLICIT_REJECT_REASONS.has(stopInfo.reason)) {
       state = "refused";
       diagnosis = {
         category: "provider_explicit_rejection",
         summary: `Provider explicitly rejected the sender before message dispatch [${stopInfo.lastStage}/${stopInfo.reason}]. Zero messages were sent.`,
+        senderTransport: classifySenderTransportFromStop(stopInfo),
+        deliveryOutcome: confirmedUnsent,
         targetChat: targetChatInfo,
         senderPermissionMode: "default",
         permissionAssessment,
         observerWaitExpired: false,
         providerDroppedAssumed: false,
         providerStop: stopInfo,
-        operatorAction: `Check Claude authentication/rate/access state for sender and target chat "${req.title}" (cliSessionId=${req.cliSessionId}) before initiating a fresh request.`,
+        operatorAction: `Check Claude authentication/rate/access state for sender and target chat ${targetChatTag} before initiating a fresh request.`,
         reattachCommand,
         reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
       };
-    } else if (stopInfo && PROVIDER_TIMEOUT_REASONS.has(stopInfo.reason)) {
+    } else if (stopInfo && SENDER_TRANSPORT_ERROR_REASONS.has(stopInfo.reason)) {
       state = "refused";
+      const transport = classifySenderTransportFromStop(stopInfo);
       diagnosis = {
-        category: "provider_reported_timeout",
-        summary: `Provider reported a timeout before SendMessage was granted [${stopInfo.lastStage}/${stopInfo.reason}]. Zero messages were sent.`,
+        category: "sender_transport_error",
+        summary: `${transport.detail} Exclusive pre-grant fence sealed unsent (zero messages sent).`,
+        senderTransport: transport,
+        deliveryOutcome: confirmedUnsent,
         targetChat: targetChatInfo,
         senderPermissionMode: "default",
         permissionAssessment,
         observerWaitExpired: false,
         providerDroppedAssumed: false,
         providerStop: stopInfo,
-        operatorAction: `Verify Claude CLI connectivity and target chat "${req.title}" (cliSessionId=${req.cliSessionId}); original dispatch was fenced unsent.`,
+        operatorAction: `Fix the sender network/TLS connectivity error (${stopInfo.reason}) and verify target chat ${targetChatTag} before starting a fresh request; zero messages were sent for this handoff.`,
         reattachCommand,
         reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
       };
     } else {
       state = "refused";
       const stopTag = stopInfo ? ` [${stopInfo.lastStage}/${stopInfo.reason}]` : "";
-      const isLocal = !stopInfo || LOCAL_PRE_SEND_STOP_REASONS.has(stopInfo.reason);
       diagnosis = {
-        category: isLocal ? "local_pre_send_refusal" : "local_pre_send_refusal",
+        category: "local_pre_send_refusal",
         summary: `Claude sender stopped before authorization grant; exclusive dispatch gate is sealed unsent${stopTag}.`,
+        senderTransport: stopInfo
+          ? classifySenderTransportFromStop(stopInfo)
+          : { status: "local_refused", detail: "Stopped before SendMessage authorization grant." },
+        deliveryOutcome: confirmedUnsent,
         targetChat: targetChatInfo,
         senderPermissionMode: "default",
         permissionAssessment,
         observerWaitExpired: false,
         providerDroppedAssumed: false,
         ...(stopInfo ? { providerStop: stopInfo } : {}),
-        operatorAction: `Verify target chat "${req.title}" (sessionId=${req.desktopSessionId}, cliSessionId=${req.cliSessionId}, cwd=${req.expectedCwd}) is open, uniquely titled, and idle before creating a new request.`,
+        operatorAction: `Verify target chat ${targetChatTag} is open, uniquely titled, and idle before creating a new request.`,
         reattachCommand,
         reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
       };
@@ -1681,62 +1846,134 @@ export async function observeClaudeDesignTask(
     diagnosis = {
       category: "provider_explicit_rejection",
       summary: `Provider explicitly rejected SendMessage delivery to "${req.title}" [${stopInfo.lastStage}/${stopInfo.reason}].`,
+      senderTransport: classifySenderTransportFromStop(stopInfo),
+      deliveryOutcome: {
+        status: "rejected_by_provider",
+        detail: `Provider explicitly rejected SendMessage for ${targetChatTag} [${stopInfo.lastStage}/${stopInfo.reason}].`,
+      },
       targetChat: targetChatInfo,
       senderPermissionMode: "default",
       permissionAssessment,
       observerWaitExpired: false,
       providerDroppedAssumed: false,
       providerStop: stopInfo,
-      operatorAction: `Inspect target chat "${req.title}" (cliSessionId=${req.cliSessionId}) and its inbound message policy (crossSessionInbound) without broadening global permissions.`,
+      operatorAction: `Inspect target chat ${targetChatTag} and its observed inbound policy (permissionMode="${effectivePermissionMode}", inboundPolicy="${currentInboundPolicy}"). Do not broaden global permissions; inspect this delivery via ${reattachCommand}.`,
       reattachCommand,
       reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
     };
   } else if (!sentRaw && stopInfo && PROVIDER_TIMEOUT_REASONS.has(stopInfo.reason)) {
+    // ONLY explicit provider-reported SendMessage delivery timeout reaches this branch!
     state = "uncertain";
     diagnosis = {
       category: "provider_reported_timeout",
-      summary: `Provider reported a timeout while delivering to "${req.title}" [${stopInfo.lastStage}/${stopInfo.reason}]. Do not auto-resend; observe the original handoff.`,
+      summary: `Provider explicitly reported a delivery timeout for SendMessage to "${req.title}" [${stopInfo.lastStage}/${stopInfo.reason}]. Do not auto-resend; observe the original handoff.`,
+      senderTransport: classifySenderTransportFromStop(stopInfo),
+      deliveryOutcome: {
+        status: "provider_reported_timeout",
+        detail: `Provider reported delivery timeout [${stopInfo.lastStage}/${stopInfo.reason}] for ${targetChatTag}; delivery remains unconfirmed and automatic resend is blocked.`,
+      },
       targetChat: targetChatInfo,
       senderPermissionMode: "default",
       permissionAssessment,
       observerWaitExpired,
       providerDroppedAssumed: false,
       providerStop: stopInfo,
-      operatorAction: `Check Claude Desktop chat "${req.title}" (cliSessionId=${req.cliSessionId}) for a held or delayed message, then re-attach with ${reattachCommand} without resending.`,
+      operatorAction: `Do not resend. Inspect target chat ${targetChatTag} (permissionMode="${effectivePermissionMode}", inboundPolicy="${currentInboundPolicy}") and continue observing the original handoff via ${reattachCommand}.`,
+      reattachCommand,
+      reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
+    };
+  } else if (!sentRaw && stopInfo && SENDER_TRANSPORT_ERROR_REASONS.has(stopInfo.reason)) {
+    // Transport / TLS / sender API error AFTER grant boundary: sender transport failed, receiver delivery outcome is UNCERTAIN (NOT provider_reported_timeout!).
+    state = "uncertain";
+    const transport = classifySenderTransportFromStop(stopInfo);
+    diagnosis = {
+      category: "delivery_outcome_unknown",
+      summary: `${transport.detail} Dispatch crossed the grant boundary without a confirmed receipt or receiver transcript row; delivery outcome is uncertain and automatic resend is blocked.`,
+      senderTransport: transport,
+      deliveryOutcome: {
+        status: "uncertain",
+        detail: `Cannot confirm whether the message reached ${targetChatTag} after sender transport failure (${stopInfo.reason}). Automatic resend is blocked.`,
+      },
+      targetChat: targetChatInfo,
+      senderPermissionMode: "default",
+      permissionAssessment,
+      observerWaitExpired,
+      providerDroppedAssumed: false,
+      providerStop: stopInfo,
+      operatorAction: `Sender encountered ${stopInfo.reason} after dispatch grant for ${targetChatTag}. Do not resend automatically; inspect the target chat and re-attach via ${reattachCommand} (re-attaching never resends).`,
       reattachCommand,
       reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
     };
   } else if (sentRaw) {
     // Sender accepted (`providerMessageId` recorded), but the message is NOT yet visible in receiver transcript!
     state = "pending";
-    if (permissionAssessment.status === "observed_mismatch") {
+    const awaitingOutcome: ReceiverDeliveryOutcome = {
+      status: "accepted_awaiting_receiver",
+      detail: `Provider accepted message ${sentRaw.providerMessageId} for ${targetChatTag}, but it has not appeared in the receiver transcript yet.`,
+    };
+    const projectLocalSettingsPath = join(req.expectedCwd, ".claude", "settings.local.json");
+
+    if (permissionAssessment.status === "explicit_refuse") {
       diagnosis = {
-        category: "observed_permission_mismatch",
-        summary: `Sender accepted message ${sentRaw.providerMessageId} for "${req.title}", but it has not appeared in the receiver transcript yet. ${permissionAssessment.detail}`,
+        category: "observed_permission_refuse",
+        summary: `Sender accepted message ${sentRaw.providerMessageId} for "${req.title}", but observed crossSessionInbound="refuse" on the target chat (Claude Code drops inbound peer messages under refuse).`,
+        senderTransport: okSenderTransport,
+        deliveryOutcome: awaitingOutcome,
         targetChat: targetChatInfo,
         senderPermissionMode: "default",
         permissionAssessment,
         observerWaitExpired,
         providerDroppedAssumed: false,
         ...(stopInfo ? { providerStop: stopInfo } : {}),
-        operatorAction:
-          currentInboundPolicy === "refuse"
-            ? `Chat "${req.title}" (cliSessionId=${req.cliSessionId}) has crossSessionInbound="refuse". Review that chat's per-session setting if you want it to accept peer messages (do not broaden global permissions), and re-attach with ${reattachCommand}.`
-            : `Open Claude Desktop chat "${req.title}" (cliSessionId=${req.cliSessionId}) to check for a held inbound-message approval prompt (caused by ${currentInboundPolicy === "hold" ? 'crossSessionInbound="hold"' : `${currentPermissionMode} vs prompting sender`}). Approve only if intended — do not broaden global permissions — then re-attach with ${reattachCommand}.`,
+        operatorAction: `Target chat ${targetChatTag} has explicit crossSessionInbound="refuse" (permissionMode="${effectivePermissionMode}"). Claude Desktop cannot show an interactive peer-message approval dialog, and Claude Code drops inbound messages while refuse applies. Do not broaden global user settings; if intended for this specific test chat only, remove the project-local "refuse" entry in ${projectLocalSettingsPath} (or that chat's session settings), and keep observing via ${reattachCommand} without resending.`,
+        reattachCommand,
+        reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
+      };
+    } else if (permissionAssessment.status === "explicit_hold") {
+      diagnosis = {
+        category: "observed_permission_hold",
+        summary: `Sender accepted message ${sentRaw.providerMessageId} for "${req.title}", but observed crossSessionInbound="hold" on the target chat. Claude Desktop cannot show an interactive approval dialog for held peer messages.`,
+        senderTransport: okSenderTransport,
+        deliveryOutcome: awaitingOutcome,
+        targetChat: targetChatInfo,
+        senderPermissionMode: "default",
+        permissionAssessment,
+        observerWaitExpired,
+        providerDroppedAssumed: false,
+        ...(stopInfo ? { providerStop: stopInfo } : {}),
+        operatorAction: `Target chat ${targetChatTag} has explicit crossSessionInbound="hold" (permissionMode="${effectivePermissionMode}"). Claude Desktop cannot display an interactive approval dialog for held peer messages. Do not resend or broaden global user settings; to release held messages for this specific test chat only, remove the project-local "hold" rule in ${projectLocalSettingsPath} (or update that chat's supported per-session setting) so compatible prompting delivery applies, then re-attach with ${reattachCommand}.`,
+        reattachCommand,
+        reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
+      };
+    } else if (permissionAssessment.status === "default_mode_mismatch") {
+      diagnosis = {
+        category: "observed_permission_mismatch",
+        summary: `Sender accepted message ${sentRaw.providerMessageId} for "${req.title}", but observed a default permission-mode class mismatch (permissionMode="${effectivePermissionMode}" with crossSessionInbound="unset" vs prompting sender). Claude Desktop cannot display an interactive approval dialog.`,
+        senderTransport: okSenderTransport,
+        deliveryOutcome: awaitingOutcome,
+        targetChat: targetChatInfo,
+        senderPermissionMode: "default",
+        permissionAssessment,
+        observerWaitExpired,
+        providerDroppedAssumed: false,
+        ...(stopInfo ? { providerStop: stopInfo } : {}),
+        operatorAction: `Target chat ${targetChatTag} is in permissionMode="${effectivePermissionMode}" with crossSessionInbound="unset", which mismatches the prompting sender under Claude Code's default inbound rule. Claude Desktop cannot display an interactive approval dialog; do not resend or broaden global user settings. If intended for this specific test chat, switch only this chat's permission mode in Claude Desktop to a prompting mode (e.g. default or acceptEdits) before dialogExpiry so Claude Code re-evaluates and delivers the held message, then re-attach with ${reattachCommand}.`,
         reattachCommand,
         reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
       };
     } else {
       diagnosis = {
         category: "awaiting_receiver_delivery",
-        summary: `Sender accepted message ${sentRaw.providerMessageId} for "${req.title}", but the request has not appeared in the receiver transcript yet${observerWaitExpired ? " (observer wait budget elapsed; provider drop is NOT assumed)" : ""}.`,
+        summary: `Sender accepted message ${sentRaw.providerMessageId} for "${req.title}", but the request has not appeared in the receiver transcript yet${observerWaitExpired ? " (observer wait budget elapsed; neither refusal nor drop is assumed)" : ""}.`,
+        senderTransport: okSenderTransport,
+        deliveryOutcome: awaitingOutcome,
         targetChat: targetChatInfo,
         senderPermissionMode: "default",
         permissionAssessment,
         observerWaitExpired,
         providerDroppedAssumed: false,
         ...(stopInfo ? { providerStop: stopInfo } : {}),
-        operatorAction: `Do not resend. Check Claude Desktop chat "${req.title}" (cliSessionId=${req.cliSessionId}) for queued work or a possible inbound approval prompt, then re-attach via ${reattachCommand}.`,
+        operatorAction: `Do not resend. Target chat ${targetChatTag} shows permissionMode="${effectivePermissionMode}" and inboundPolicy="${currentInboundPolicy}". Delivery is still unverified (neither refusal nor drop is assumed), and Claude Desktop cannot display an interactive peer-message approval dialog. Keep observing the original handoff via ${reattachCommand}.`,
         reattachCommand,
         reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
       };
@@ -1748,12 +1985,20 @@ export async function observeClaudeDesignTask(
     diagnosis = {
       category: "awaiting_receiver_delivery",
       summary: `Sender dispatch for "${req.title}" is currently in progress in the owning coordinator; observing without duplicating dispatch.`,
+      senderTransport: {
+        status: "unknown",
+        detail: "Owning coordinator dispatch is currently in progress before deadline.",
+      },
+      deliveryOutcome: {
+        status: "accepted_awaiting_receiver",
+        detail: `Dispatch to ${targetChatTag} is currently in progress in the owning coordinator.`,
+      },
       targetChat: targetChatInfo,
       senderPermissionMode: "default",
       permissionAssessment,
       observerWaitExpired,
       providerDroppedAssumed: false,
-      operatorAction: `Do not resend. Re-attach via ${reattachCommand} to inspect delivery progress.`,
+      operatorAction: `Do not resend. Continue observing ${targetChatTag} via ${reattachCommand}.`,
       reattachCommand,
       reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
     };
@@ -1764,13 +2009,20 @@ export async function observeClaudeDesignTask(
     diagnosis = {
       category: "delivery_outcome_unknown",
       summary: `Delivery outcome for "${req.title}" is unknown${stopTag}: dispatch crossed the grant boundary without a confirmed provider receipt or receiver transcript entry. Automatic retry is blocked.`,
+      senderTransport: stopInfo
+        ? classifySenderTransportFromStop(stopInfo)
+        : { status: "unknown", detail: "Sender exited after dispatch grant without recording a receipt." },
+      deliveryOutcome: {
+        status: "uncertain",
+        detail: `Cannot confirm whether ${targetChatTag} received the message${stopTag}. Automatic resend is blocked.`,
+      },
       targetChat: targetChatInfo,
       senderPermissionMode: "default",
       permissionAssessment,
       observerWaitExpired,
       providerDroppedAssumed: false,
       ...(stopInfo ? { providerStop: stopInfo } : {}),
-      operatorAction: `Open Claude Desktop chat "${req.title}" (cliSessionId=${req.cliSessionId}) to check whether the message arrived or is waiting for approval, then re-attach via ${reattachCommand} (re-attaching never resends).`,
+      operatorAction: `Inspect Claude Desktop chat ${targetChatTag} directly (permissionMode="${effectivePermissionMode}", inboundPolicy="${currentInboundPolicy}"). Claude Desktop does not show an interactive peer-message approval dialog. Do not resend automatically; keep observing via ${reattachCommand}.`,
       reattachCommand,
       reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
     };
@@ -2055,6 +2307,8 @@ export function compileClaudeDesignPrompt(params: {
   workspaceRoot: string;
   files: NormalizedDesignFile[];
   acceptanceCriteria?: string[];
+  outputFiles?: NormalizedDesignOutputTarget[];
+  outputDirectories?: NormalizedDesignOutputTarget[];
 }): string {
   const fileLines = params.files.map((f, idx) => {
     const kindLabel =
@@ -2081,9 +2335,22 @@ export function compileClaudeDesignPrompt(params: {
     "",
     "Progress & Output Expectations:",
     "- Open the relevant files above with Read before making design decisions.",
-    "- Do not reply with only an acknowledgment (e.g. 'received'/'starting') as your complete design response; once you begin designing, state your concrete design decision (for example, which element moves where and why) or produce your first concrete output file.",
+    "- Do not reply with only an acknowledgment (e.g. 'received'/'starting') as your complete design response; once you begin designing, state your concrete design decision (for example, which element moves where and why) or produce your first concrete output file in a designated output target.",
     "- Optional machine-readable decision block: ```design-decision\\n{\"decisions\":[{\"element\":\"...\",\"action\":\"...\",\"from\":\"...\",\"to\":\"...\",\"rationale\":\"...\"}]}\\n```",
   ];
+
+  if (
+    (params.outputFiles && params.outputFiles.length > 0) ||
+    (params.outputDirectories && params.outputDirectories.length > 0)
+  ) {
+    sections.push("", "Designated Design Output Targets:");
+    for (const file of params.outputFiles ?? []) {
+      sections.push(`- [output-file] ${file.canonicalPath}`);
+    }
+    for (const dir of params.outputDirectories ?? []) {
+      sections.push(`- [output-dir] ${dir.canonicalPath}`);
+    }
+  }
 
   if (params.acceptanceCriteria && params.acceptanceCriteria.length > 0) {
     sections.push(

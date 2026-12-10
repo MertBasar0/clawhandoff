@@ -203,6 +203,11 @@ const sendInput = {
   notify_when_idle: true,
 };
 
+// Optional artificial delay to test concurrent in-flight requestId collision deterministically.
+if (typeof behavior.delayBeforeSendMs === "number" && behavior.delayBeforeSendMs > 0) {
+  await new Promise((resolveDelay) => setTimeout(resolveDelay, behavior.delayBeforeSendMs));
+}
+
 // Optional mutation right before SendMessage PreToolUse to test late drift!
 if (behavior.mutateBeforeSend) {
   const mutated = loadState();
@@ -247,6 +252,18 @@ postSendState.sends.push({
   at: Date.now(),
 });
 saveState(postSendState);
+
+// Simulate connection or TLS transport error AFTER crossing the SendMessage grant boundary!
+if (behavior.postGrantProviderError) {
+  emit({ type: "assistant", error: behavior.postGrantProviderError, is_api_error_message: true });
+  emit({
+    type: "result",
+    subtype: "error_during_execution",
+    is_error: true,
+    error: behavior.postGrantProviderError,
+  });
+  process.exit(1);
+}
 
 // Simulate explicit provider rejection of SendMessage.
 if (behavior.rejectSend) {

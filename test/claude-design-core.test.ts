@@ -293,7 +293,7 @@ test("ClaudeSenderOutput distinguishes explicit SendMessage rejection, provider 
     (e) => e instanceof ClaudeSenderCheckError && e.reason === "provider_rejected_send",
   );
 
-  // Explicit provider timeout
+  // Explicit provider timeout on SendMessage
   const sTimeout = new ClaudeSenderOutput(sender);
   sTimeout.accept(init, () => {});
   sTimeout.accept(use, () => {});
@@ -309,6 +309,26 @@ test("ClaudeSenderOutput distinguishes explicit SendMessage rejection, provider 
       ),
     (e) => e instanceof ClaudeSenderCheckError && e.reason === "provider_send_timeout",
   );
+
+  // Finding 4: connection_failed, tls_cert_invalid, and API request_timeout map to distinct stop reasons
+  for (const [wireCode, expectedReason] of [
+    ["connection_failed", "provider_connection"],
+    ["tls_cert_invalid", "provider_tls_error"],
+    ["tls_untrusted_ca", "provider_tls_error"],
+    ["tls_cert_signature_failure", "provider_tls_error"],
+    ["client_certificate", "provider_tls_error"],
+    ["request_timeout", "provider_request_timeout"],
+    ["stream_idle_timeout", "provider_request_timeout"],
+  ] as const) {
+    const out = new ClaudeSenderOutput(sender);
+    out.accept(init, () => {});
+    out.accept(row({ type: "assistant", error: wireCode, is_api_error_message: true }), () => {});
+    out.accept(
+      row({ type: "result", subtype: "error_during_execution", is_error: true, error: wireCode }),
+      () => {},
+    );
+    assert.equal(out.stoppedReason(1), expectedReason, `Expected ${wireCode} -> ${expectedReason}`);
+  }
 
   // First stop writer stays atomic and privacy-preserving
   const dir = mkdtempSync(join(tmpdir(), "clawhandoff-stop-"));
@@ -474,7 +494,230 @@ test("analyzeClaudeDesignTurn distinguishes HTML source read vs rendered view an
   assert.equal(out2.designStarted.observed, true);
   assert.equal(out2.designStarted.basis, "design_decision");
   assert.equal(out2.designStarted.rowUuid, decAns.uuid);
+  assert.equal(out2.designStarted.receiverCliSessionId, cliSessionId);
+  assert.equal(out2.designStarted.receiverDesktopSessionId, desktopSessionId);
   assert.match(out2.designStarted.excerpt!, /sol kenar çubuğuna/);
+});
+
+test("Finding 2 & 3 unit checks: indecision/questions/unrelated writes stay false while concrete Turkish decision and declared output Write/Edit pass", () => {
+  const root = "E:\\design-project";
+  const outputFile = normalizeDesignPath("output/hud-draft.svg", root);
+  const outputDir = normalizeDesignPath("output", root);
+
+  const runTextTurn = (replyText: string) => {
+    const p = peerRow();
+    const ans = {
+      type: "assistant",
+      sessionId: cliSessionId,
+      uuid: randomUUID(),
+      parentUuid: p.row.uuid,
+      turnPromptId: p.turn,
+      message: { id: "m_ans", stop_reason: "end_turn", content: [{ type: "text", text: replyText }] },
+    };
+    const stop = {
+      type: "system",
+      sessionId: cliSessionId,
+      uuid: randomUUID(),
+      parentUuid: ans.uuid,
+      turnPromptId: p.turn,
+      subtype: "stop_hook_summary",
+      hookErrors: [],
+      preventedContinuation: false,
+    };
+    return {
+      turn: p.turn,
+      ansUuid: ans.uuid,
+      result: analyzeClaudeDesignTurn({
+        lines: [p.row, ans, stop],
+        cliSessionId,
+        desktopSessionId,
+        expectedEnvelope: envelopeContent,
+        expectedMessageId: messageId,
+        workspaceRoot: root,
+        trackedFiles: [],
+        outputFiles: [{ requestedPath: "output/hud-draft.svg", ...outputFile }],
+        completedTurnsBefore: 0,
+        metadataAfter: { completedTurns: 1, lastAssistantUuid: ans.uuid, lastAssistantCliSessionId: cliSessionId },
+      }),
+    };
+  };
+
+  for (const nonDecision of [
+    "Karar: Panel için henüz karar vermedim.",
+    "Paneli sola mı taşısak?",
+    "Aldım, başlıyorum.",
+    "Karar: Durum rozetini şimdilik sağ üst köşeye taşımıyorum.",
+    "Decision: Still deciding whether to move the panel to the left rail.",
+  ]) {
+    const { result } = runTextTurn(nonDecision);
+    assert.equal(result.turnClosed, true, `Turn should close for "${nonDecision}"`);
+    assert.equal(result.designStarted.observed, false, `Expected designStarted=false for "${nonDecision}"`);
+  }
+
+  const positive = runTextTurn("Durum rozetini sağ üst köşeye taşıyorum.");
+  assert.equal(positive.result.turnClosed, true);
+  assert.equal(positive.result.designStarted.observed, true);
+  assert.equal(positive.result.designStarted.basis, "design_decision");
+  assert.equal(positive.result.designStarted.rowUuid, positive.ansUuid);
+  assert.equal(positive.result.designStarted.turnId, positive.turn);
+  assert.equal(positive.result.designStarted.receiverCliSessionId, cliSessionId);
+  assert.equal(positive.result.designStarted.receiverDesktopSessionId, desktopSessionId);
+
+  // Multi-turn transcript: earlier positive turn MUST NOT leak to subsequent undecided turn
+  const t1 = peerRow({ body: "[clawhandoff-message:r-prev]\nPrev", msgId: randomUUID() });
+  const t1Ans = {
+    type: "assistant",
+    sessionId: cliSessionId,
+    uuid: randomUUID(),
+    parentUuid: t1.row.uuid,
+    turnPromptId: t1.turn,
+    message: { id: "m_t1", stop_reason: "end_turn", content: [{ type: "text", text: "Durum rozetini sağ üst köşeye taşıyorum." }] },
+  };
+  const t1Stop = {
+    type: "system",
+    sessionId: cliSessionId,
+    uuid: randomUUID(),
+    parentUuid: t1Ans.uuid,
+    turnPromptId: t1.turn,
+    subtype: "stop_hook_summary",
+    hookErrors: [],
+    preventedContinuation: false,
+  };
+  const t2 = peerRow({ parentUuid: t1Stop.uuid });
+  const t2Ans = {
+    type: "assistant",
+    sessionId: cliSessionId,
+    uuid: randomUUID(),
+    parentUuid: t2.row.uuid,
+    turnPromptId: t2.turn,
+    message: { id: "m_t2", stop_reason: "end_turn", content: [{ type: "text", text: "Karar: Panel için henüz karar vermedim." }] },
+  };
+  const t2Stop = {
+    type: "system",
+    sessionId: cliSessionId,
+    uuid: randomUUID(),
+    parentUuid: t2Ans.uuid,
+    turnPromptId: t2.turn,
+    subtype: "stop_hook_summary",
+    hookErrors: [],
+    preventedContinuation: false,
+  };
+  const turn2Out = analyzeClaudeDesignTurn({
+    lines: [t1.row, t1Ans, t1Stop, t2.row, t2Ans, t2Stop],
+    cliSessionId,
+    desktopSessionId,
+    expectedEnvelope: envelopeContent,
+    expectedMessageId: messageId,
+    workspaceRoot: root,
+    trackedFiles: [],
+    completedTurnsBefore: 1,
+    metadataAfter: { completedTurns: 2, lastAssistantUuid: t2Ans.uuid, lastAssistantCliSessionId: cliSessionId },
+  });
+  assert.equal(turn2Out.turnClosed, true);
+  assert.equal(turn2Out.designStarted.observed, false);
+
+  // Finding 3 unit check: unrelated workspace write vs task-associated output directory Write/Edit
+  const runWriteTurn = (
+    toolName: "Write" | "Edit",
+    filePath: string,
+    isError: boolean,
+    opts?: { outputFiles?: { requestedPath: string; canonicalPath: string; matchKey: string }[]; outputDirectories?: { requestedPath: string; canonicalPath: string; matchKey: string }[] },
+  ) => {
+    const p = peerRow();
+    const callUuid = randomUUID();
+    const resUuid = randomUUID();
+    const ansUuid = randomUUID();
+    const stopUuid = randomUUID();
+    const toolUseId = `toolu_${toolName.toLowerCase()}_1`;
+    const rows = [
+      p.row,
+      {
+        type: "assistant",
+        sessionId: cliSessionId,
+        uuid: callUuid,
+        parentUuid: p.row.uuid,
+        turnPromptId: p.turn,
+        message: { id: "m_w", content: [{ type: "tool_use", name: toolName, id: toolUseId, input: { file_path: filePath } }] },
+      },
+      {
+        type: "user",
+        sessionId: cliSessionId,
+        uuid: resUuid,
+        parentUuid: callUuid,
+        turnPromptId: p.turn,
+        message: { content: [{ type: "tool_result", tool_use_id: toolUseId, is_error: isError, content: isError ? "Failed" : "OK" }] },
+      },
+      {
+        type: "assistant",
+        sessionId: cliSessionId,
+        uuid: ansUuid,
+        parentUuid: resUuid,
+        turnPromptId: p.turn,
+        message: { id: "m_end", stop_reason: "end_turn", content: [{ type: "text", text: "Tamam." }] },
+      },
+      {
+        type: "system",
+        sessionId: cliSessionId,
+        uuid: stopUuid,
+        parentUuid: ansUuid,
+        turnPromptId: p.turn,
+        subtype: "stop_hook_summary",
+        hookErrors: [],
+        preventedContinuation: false,
+      },
+    ];
+    return {
+      callUuid,
+      resUuid,
+      toolUseId,
+      result: analyzeClaudeDesignTurn({
+        lines: rows,
+        cliSessionId,
+        desktopSessionId,
+        expectedEnvelope: envelopeContent,
+        expectedMessageId: messageId,
+        workspaceRoot: root,
+        trackedFiles: [],
+        outputFiles: opts?.outputFiles,
+        outputDirectories: opts?.outputDirectories,
+        completedTurnsBefore: 0,
+        metadataAfter: { completedTurns: 1, lastAssistantUuid: ansUuid, lastAssistantCliSessionId: cliSessionId },
+      }),
+    };
+  };
+
+  // Out-of-workspace note -> false
+  const outside = runWriteTurn("Write", "E:\\outside-notes\\note.txt", false, {
+    outputDirectories: [{ requestedPath: "output", ...outputDir }],
+  });
+  assert.equal(outside.result.designStarted.observed, false);
+  assert.equal(outside.result.designStarted.ignoredOutputs?.[0]?.reason, "outside_workspace");
+
+  // Unrelated workspace file notes/status.txt -> false
+  const unrelated = runWriteTurn("Write", "notes/status.txt", false, {
+    outputDirectories: [{ requestedPath: "output", ...outputDir }],
+  });
+  assert.equal(unrelated.result.designStarted.observed, false);
+  assert.equal(unrelated.result.designStarted.ignoredOutputs?.[0]?.reason, "not_task_output");
+
+  // Failed Write to declared output/hud-draft.svg -> false
+  const failedWrite = runWriteTurn("Write", "output/hud-draft.svg", true, {
+    outputFiles: [{ requestedPath: "output/hud-draft.svg", ...outputFile }],
+  });
+  assert.equal(failedWrite.result.designStarted.observed, false);
+  assert.equal(failedWrite.result.designStarted.ignoredOutputs?.[0]?.reason, "failed_write");
+
+  // Successful Edit to declared output/hud-draft.svg -> first_output with full provenance!
+  const goodEdit = runWriteTurn("Edit", "output/hud-draft.svg", false, {
+    outputDirectories: [{ requestedPath: "output", ...outputDir }],
+  });
+  assert.equal(goodEdit.result.designStarted.observed, true);
+  assert.equal(goodEdit.result.designStarted.basis, "first_output");
+  assert.equal(goodEdit.result.designStarted.toolName, "Edit");
+  assert.equal(goodEdit.result.designStarted.toolUseId, goodEdit.toolUseId);
+  assert.equal(goodEdit.result.designStarted.rowUuid, goodEdit.callUuid);
+  assert.equal(goodEdit.result.designStarted.resultRowUuid, goodEdit.resUuid);
+  assert.equal(goodEdit.result.designStarted.outputPath, outputFile.canonicalPath);
 });
 
 test("real --sender-hook subprocess validates Unicode payload + preview, rejects tampering, and never leaks secrets", async () => {

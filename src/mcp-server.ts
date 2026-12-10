@@ -196,6 +196,8 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
         envelope: StartExistingHandoffInputSchema._def.schema.shape.envelope,
         files: StartExistingHandoffInputSchema._def.schema.shape.files,
         workspaceRoot: StartExistingHandoffInputSchema._def.schema.shape.workspaceRoot,
+        outputFiles: StartExistingHandoffInputSchema._def.schema.shape.outputFiles,
+        outputDirectories: StartExistingHandoffInputSchema._def.schema.shape.outputDirectories,
         waitBudgetMs: StartExistingHandoffInputSchema._def.schema.shape.waitBudgetMs,
       },
     },

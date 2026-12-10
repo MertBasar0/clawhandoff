@@ -102,12 +102,16 @@ async function runCliCommand(command: string, args: readonly string[]): Promise<
       const workspaceRoot = getFlag(args, "--workspace-root");
       const briefArg = getFlag(args, "--brief");
       const briefFile = getFlag(args, "--brief-file");
+      const taskTitle = getFlag(args, "--task-title");
       const files = getFlags(args, "--file");
+      const acceptanceCriteria = getFlags(args, "--criterion");
+      const outputFiles = getFlags(args, "--output-file");
+      const outputDirectories = getFlags(args, "--output-dir");
       const brief = briefFile ? readFileSync(briefFile, "utf8") : briefArg;
 
       if (!targetId || !requestId || !brief || (!title && !sessionId && !cliSessionId)) {
         throw new Error(
-          "Usage: clawhandoff claude-design-send --config <config.json> (--task <task.json> | --target <targetId> --request-id <id> (--title <title> | --session-id <local_...>) [--expected-cwd <dir>] (--brief <text> | --brief-file <path>) [--file <path> ...]) [--wait-ms <ms>]",
+          "Usage: clawhandoff claude-design-send --config <config.json> (--task <task.json> | --target <targetId> --request-id <id> (--title <title> | --session-id <local_...>) [--expected-cwd <dir>] (--brief <text> | --brief-file <path>) [--file <path> ...] [--criterion <text> ...] [--output-file <path> ...] [--output-dir <dir> ...]) [--wait-ms <ms>]",
         );
       }
 
@@ -121,9 +125,13 @@ async function runCliCommand(command: string, args: readonly string[]): Promise<
         },
         designTask: {
           requestId,
+          ...(taskTitle ? { title: taskTitle } : {}),
           brief,
           files,
           ...(workspaceRoot ? { workspaceRoot } : {}),
+          ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
+          ...(outputFiles.length > 0 ? { outputFiles } : {}),
+          ...(outputDirectories.length > 0 ? { outputDirectories } : {}),
         },
         ...(waitBudgetMs !== undefined ? { waitBudgetMs } : {}),
       };

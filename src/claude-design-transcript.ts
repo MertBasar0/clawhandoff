@@ -2,14 +2,20 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { relative, win32 } from "node:path";
 import { z } from "zod";
-import { normalizeDesignPath } from "./claude-design-paths.js";
+import {
+  isCanonicalPathWithin,
+  isStrictlyWithinCanonicalDir,
+  normalizeDesignPath,
+} from "./claude-design-paths.js";
 import type {
   DesignFileAccessKind,
   DesignStartDecision,
   DesignStartEvidence,
   FileEvidenceEntry,
   FileEvidenceSummary,
+  IgnoredDesignWrite,
   NormalizedDesignFile,
+  NormalizedDesignOutputTarget,
   UnmatchedFileRead,
 } from "./claude-design-types.js";
 
@@ -398,16 +404,23 @@ const CONCRETE_UI_TARGET_RE =
   /(?:\b(?:hud|bar|topbar|top\s+bar|status\s+bar|sidebar|side\s+bar|rail|panel|header|footer|drawer|modal|card|badge|counter|button|action|tab|column|grid|strip|slot|overlay|banner|chip|pill|toolbar|dock|viewport|layout|section|navigation|nav|filter|summary|list|widget|controls?|icon|title|avatar|tooltip|popover|preview)\b|(?:[çc]ubuk|[çc]ubu[ğg]|panel|ba[şs]l[ıi]k|alt\s*bilgi|kenar\s*[çc]ubu[ğg]|kart|rozet|saya[çc]|d[üu][ğg]me|buton|sekme|s[üu]tun|[ıi]zgara|[çc]ekmece|[şs]erit|katman|k[öo][şs]e|aksiyon|filtre|[öo][ğg]e|bile[şs]en|yerle[şs]im|taslak|pencere|[üu]st\s+alan|alt\s+alan|sol\s+alan|sa[ğg]\s+alan|sol\s+ray|sa[ğg]\s+ray|durum\s+sat[ıi]r))/iu;
 
 const CONCRETE_DECISION_ACTION_RE =
-  /(?:\b(?:move|moving|relocate|relocating|place|placing|anchor|anchoring|pin|pinning|collapse|collapsing|group|grouping|split|splitting|stack|stacking|dock|docking|replace|replacing|remove|removing|hide|hiding|resize|resizing|shrink|shrinking|expand|expanding|align|aligning|keep|keeping|promote|demote|extract|merge|consolidate|separate|set\s+(?:the\s+)?(?:height|width|padding|gap|columns?))\b|(?:ta[şs][ıi](?:yaca[ğg]|yor|y[ıi]p|nacak|n[ıi]yor|d[ıi]k|r[ıi]z)|yerle[şs]tir(?:ece[ğg]|iyor|ip|dik)|konumland[ıi]r(?:aca[ğg]|ıyor|ip|d[ıi]k)|sabitle(?:yece[ğg]|yip|yerek|dik|dim|riz)|daralt(?:aca[ğg]|ıyor|ip|t[ıi]k)|grupla(?:yaca[ğg]|yor|y[ıi]p|d[ıi]k)|ay[ıi]r(?:aca[ğg]|ıyor|ip|d[ıi]k)|kald[ıi]r(?:aca[ğg]|ıyor|ip|d[ıi]k)|de[ğg]i[şs]tir(?:ece[ğg]|iyor|ip|dik)|al[ıi]yor(?:uz|um)|alaca[ğg][ıi][mz]|birle[şs]tir(?:ece[ğg]|iyor|ip|dik)|gizle(?:yece[ğg]|yip|dik)|[çc]ekece[ğg]|ekleyece[ğg]|ekliyor(?:uz|um)))/iu;
+  /(?:\b(?:move|moving|moved|relocate|relocating|relocated|place|placing|placed|anchor|anchoring|anchored|pin|pinning|pinned|collapse|collapsing|collapsed|group|grouping|grouped|split|splitting|stack|stacking|stacked|dock|docking|docked|replace|replacing|replaced|remove|removing|removed|hide|hiding|resize|resizing|resized|shrink|shrinking|expand|expanding|expanded|align|aligning|aligned|keep|keeping|promote|demote|extract|merge|consolidate|separate|set\s+(?:the\s+)?(?:height|width|padding|gap|columns?))\b|(?:ta[şs][ıi](?:yaca[ğg][ıi][mz]|yor(?:um|uz)?|y[ıi]p|nacak|n[ıi]yor|d[ıi][mk]|r[ıi]z)|yerle[şs]tir(?:ece[ğg][ıi][mz]|iyor(?:um|uz)?|ip|di[mk])|konumland[ıi]r(?:aca[ğg][ıi][mz]|ıyor(?:um|uz)?|ip|d[ıi][mk])|sabitle(?:yece[ğg][ıi][mz]|yor(?:um|uz)?|yip|yerek|di[mk]|riz)|daralt(?:aca[ğg][ıi][mz]|ıyor(?:um|uz)?|ip|t[ıi][mk])|geni[şs]let(?:ece[ğg][ıi][mz]|iyor(?:um|uz)?|ip|ti[mk])|grupla(?:yaca[ğg][ıi][mz]|yor(?:um|uz)?|y[ıi]p|d[ıi][mk])|ay[ıi]r(?:aca[ğg][ıi][mz]|ıyor(?:um|uz)?|ip|d[ıi][mk])|kald[ıi]r(?:aca[ğg][ıi][mz]|ıyor(?:um|uz)?|ip|d[ıi][mk])|de[ğg]i[şs]tir(?:ece[ğg][ıi][mz]|iyor(?:um|uz)?|ip|di[mk])|al[ıi]yor(?:um|uz)|alaca[ğg][ıi][mz]|birle[şs]tir(?:ece[ğg][ıi][mz]|iyor(?:um|uz)?|ip|di[mk])|gizle(?:yece[ğg][ıi][mz]|yor(?:um|uz)?|yip|di[mk])|[çc]ek(?:ece[ğg][ıi][mz]|iyor(?:um|uz)?|ti[mk])|ekle(?:yece[ğg][ıi][mz]|yor(?:um|uz)?|yip|di[mk])|hizala(?:yaca[ğg][ıi][mz]|yor(?:um|uz)?|y[ıi]p|d[ıi][mk])|koy(?:aca[ğg][ıi][mz]|uyor(?:um|uz)?|du[mk])|aktar(?:aca[ğg][ıi][mz]|ıyor(?:um|uz)?|d[ıi][mk])|indir(?:ece[ğg][ıi][mz]|iyor(?:um|uz)?|di[mk])))/iu;
 
 const SPATIAL_OR_STRUCTURAL_RE =
-  /(?:\b(?:from|into|to\s+the|top|bottom|left|right|corner|edge|inline|compact|fixed|sticky|floating|collapsible|horizontal|vertical|\d+\s*(?:px|rem|em|%|cols?|columns?))\b|(?:[üu]st|alt|sol|sa[ğg]|k[öo][şs]e|kenar|yan\s+yana|dikey|yatay|kompakt|sabit|a[çc][ıi]l[ıi]r|katlan[ıi]r|\d+\s*(?:px|rem|%)|dan\b|den\b|tan\b|ten\b|na\b|ne\b|ya\b|ye\b))/iu;
+  /(?:\b(?:from|into|to\s+the|top|bottom|left|right|corner|edge|inline|compact|fixed|sticky|floating|collapsible|horizontal|vertical|\d+\s*(?:px|rem|em|%|cols?|columns?))\b|(?:[üu]st|alt|sol|sa[ğg]|k[öo][şs]e|kenar|yan\s+yana|dikey|yatay|kompakt|sabit|a[çc][ıi]l[ıi]r|katlan[ıi]r|ortaya|merkeze|sat[ıi]r|s[üu]tun|\d+\s*(?:px|rem|%)))/iu;
 
 const EXPLICIT_DECISION_PREFIX_RE =
   /^(?:[-*•]\s*)?(?:\*\*)?(?:tasar[ıi]m\s+karar[ıi]|ilk\s+karar|karar|design\s+decision|layout\s+decision|decision)(?:\*\*)?\s*[:—-]\s*(.+)$/iu;
 
 const NON_COMMITTAL_ONLY_RE =
   /(?:\b(?:i(?:'ll|\s+will)\s+(?:read|check|review|look\s+at|inspect|start|begin|get\s+started)|let\s+me\s+(?:read|check|open|inspect|review)|starting\s+(?:now|soon|on)|got\s+it|received\s+(?:the\s+)?(?:brief|request|message|files?))\b|(?:okuyup\s+ba[şs]l[ıi]yorum|inceleyip\s+d[öo]nece[ğg]im|dosyalar[ıi]\s+a[çc][ıi]p\s+bakaca[ğg][ıi]m|hemen\s+ba[şs]l[ıi]yorum|tasar[ıi]ma\s+ba[şs]l[ıi]yorum|iste[ğg]i\s+ald[ıi]m|mesaj[ıi]\s+ald[ıi]m))/iu;
+
+/**
+ * Rejects indecision, deferrals, hypothetical/conditional proposals, interrogatives, and negated
+ * layout verbs in Turkish and English so non-decisions can never count as `designStarted`.
+ */
+const NON_DECISION_OR_INDECISION_RE =
+  /(?:hen[üu]z\s+karar\s+ver|karar\s+ver(?:me|eme)|karars[ıi]z|netle[şs]me(?:di|miş)|netle[şs]tir(?:ece[ğg]|me)|belli\s+de[ğg]il|kesin\s+de[ğg]il|kesinle[şs]me|emin\s+de[ğg]il|karar\s+(?:yok|bekliyor|sonra|daha\s+sonra)|d[üu][şs][üu]n[üu]yorum|de[ğg]erlendir(?:ece[ğg]|iyorum)|bakaca[ğg][ıi][mz]|inceleyece[ğg][ıi][mz]|sonra\s+karar|[şs]imdilik\s+karar|olabilir(?:\s+mi)?|acaba|hangisi|nereye|nas[ıi]l\s+olur|(?:^|[\s,;:—-])(?:m[ıiuü]|m[ıiuü]y[ıiuü][mz]|m[ıiuü]y[ıiuü]z|m[ıiuü]s[ıiuü]n)(?=$|[\s.,!?;:—-])|(?:ta[şs][ıi]|yerle[şs]tir|konumland[ıi]r|sabitle|daralt|geni[şs]let|grupla|ay[ıi]r|kald[ıi]r|de[ğg]i[şs]tir|birle[şs]tir|gizle|ekle|hizala|koy|aktar|indir|[çc]ek|al)(?:s[ae][km]|m[ıiuü]yor|m[ae]y[ae]c[ae][ğg]|m[ae]d[ıiuü]|m[ae]m|m[ae]z)|\b(?:haven'?t\s+decided|have\s+not\s+decided|not\s+decided|undecided|no\s+decision(?:\s+yet)?|not\s+sure(?:\s+yet)?|still\s+(?:deciding|thinking|exploring|evaluating|reviewing)|will\s+decide|decide\s+later|to\s+be\s+decided|tbd|unsure|uncertain|haven'?t\s+chosen|don'?t\s+know\s+yet|maybe|perhaps|might\s+(?:move|place|put|relocate|keep)|could\s+(?:we|i)\b|should\s+(?:we|i)\b|would\s+it\s+be|what\s+if\s+we|whether\s+to|not\s+(?:moving|relocating|placing|changing|removing|hiding|adding|pinning|docking|grouping|splitting|stacking)|won'?t\s+(?:move|relocate|place|change|remove|hide|add|pin|dock)|do\s+not\s+(?:move|relocate|place|change|remove|hide)|don'?t\s+(?:move|relocate|place|change|remove|hide))\b)/iu;
 
 function isAckOnlyText(text: string): boolean {
   const cleaned = text.trim();
@@ -424,6 +437,19 @@ function isAckOnlyText(text: string): boolean {
   );
 }
 
+function isConcreteAdoptedDecisionSentence(candidate: string): boolean {
+  const cleaned = candidate.trim();
+  if (cleaned.length < 14) return false;
+  if (cleaned.includes("?")) return false;
+  if (isAckOnlyText(cleaned)) return false;
+  if (NON_DECISION_OR_INDECISION_RE.test(cleaned)) return false;
+  return (
+    CONCRETE_UI_TARGET_RE.test(cleaned) &&
+    CONCRETE_DECISION_ACTION_RE.test(cleaned) &&
+    SPATIAL_OR_STRUCTURAL_RE.test(cleaned)
+  );
+}
+
 function extractStructuredDecisions(text: string): DesignStartDecision[] | undefined {
   const fenceRe = /```(?:design-decision|handoff-design)\s*\r?\n([\s\S]*?)```/gi;
   for (const match of text.matchAll(fenceRe)) {
@@ -435,11 +461,15 @@ function extractStructuredDecisions(text: string): DesignStartDecision[] | undef
       const valid = parsed.data.decisions.filter((d) => {
         const element = (d.element ?? d.target ?? "").trim();
         const action = d.action.trim();
-        if (isAckOnlyText(action)) return false;
         const combined = [element, action, d.from, d.to, d.placement].filter(Boolean).join(" ");
+        if (isAckOnlyText(action) || combined.includes("?")) return false;
+        if (NON_DECISION_OR_INDECISION_RE.test(combined)) return false;
+        if (d.rationale && NON_DECISION_OR_INDECISION_RE.test(d.rationale)) return false;
         return (
           (element.length >= 2 && (Boolean(d.to || d.placement || d.from) || CONCRETE_DECISION_ACTION_RE.test(action))) ||
-          (CONCRETE_UI_TARGET_RE.test(combined) && CONCRETE_DECISION_ACTION_RE.test(combined))
+          (CONCRETE_UI_TARGET_RE.test(combined) &&
+            CONCRETE_DECISION_ACTION_RE.test(combined) &&
+            SPATIAL_OR_STRUCTURAL_RE.test(combined))
         );
       });
       if (valid.length > 0) {
@@ -466,33 +496,33 @@ function extractNaturalDesignDecision(text: string): string | undefined {
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith(">"));
 
+  // Check explicit "Karar:" / "Decision:" lines using the exact same adopted-decision predicate
+  // (merely prefixing "Karar:" or naming a UI element without an adopted concrete action never qualifies).
   for (const line of lines) {
     const prefixMatch = EXPLICIT_DECISION_PREFIX_RE.exec(line);
-    if (prefixMatch) {
-      const body = prefixMatch[1]!.trim();
-      if (
-        body.length >= 12 &&
-        !body.endsWith("?") &&
-        !isAckOnlyText(body) &&
-        (CONCRETE_UI_TARGET_RE.test(body) || CONCRETE_DECISION_ACTION_RE.test(body))
-      ) {
+    if (!prefixMatch) continue;
+    const body = prefixMatch[1]!.trim();
+    const bodySentences = body
+      .split(/(?<=[.!?;])\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const sentence of bodySentences) {
+      if (isConcreteAdoptedDecisionSentence(sentence)) {
         return line.slice(0, 320);
       }
     }
   }
 
   const sentences = lines
-    .flatMap((line) => line.split(/(?<=[.!;])\s+/))
+    .flatMap((line) => {
+      const stripped = EXPLICIT_DECISION_PREFIX_RE.exec(line)?.[1]?.trim() ?? line;
+      return stripped.split(/(?<=[.!?;])\s+/);
+    })
     .map((s) => s.trim())
-    .filter((s) => s.length >= 16 && !s.endsWith("?"));
+    .filter(Boolean);
 
   for (const sentence of sentences) {
-    if (isAckOnlyText(sentence)) continue;
-    if (
-      CONCRETE_UI_TARGET_RE.test(sentence) &&
-      CONCRETE_DECISION_ACTION_RE.test(sentence) &&
-      SPATIAL_OR_STRUCTURAL_RE.test(sentence)
-    ) {
+    if (isConcreteAdoptedDecisionSentence(sentence)) {
       return sentence.slice(0, 320);
     }
   }
@@ -524,6 +554,8 @@ export interface AnalyzeClaudeDesignTurnInput {
   expectedMessageId?: string;
   workspaceRoot: string;
   trackedFiles: readonly NormalizedDesignFile[];
+  outputFiles?: readonly NormalizedDesignOutputTarget[];
+  outputDirectories?: readonly NormalizedDesignOutputTarget[];
   completedTurnsBefore: number;
   metadataAfter: {
     completedTurns: number;
@@ -905,7 +937,11 @@ export function analyzeClaudeDesignTurn(
   }
 
   const unmatchedReads: UnmatchedFileRead[] = [];
+  const ignoredOutputs: IgnoredDesignWrite[] = [];
   const seenToolIds = new Set<string>();
+  const workspaceRootNorm = normalizeDesignPath(opts.workspaceRoot);
+  const declaredOutputFileKeys = new Set((opts.outputFiles ?? []).map((o) => o.matchKey));
+  const declaredOutputDirKeys = (opts.outputDirectories ?? []).map((d) => d.matchKey);
   let firstOutputWrite:
     | {
         toolName: string;
@@ -1046,21 +1082,65 @@ export function analyzeClaudeDesignTurn(
       }
     }
 
-    // 2. Same-turn verified first output artifact (`Write` / `Edit` / `MultiEdit`).
-    if (!firstOutputWrite && !isError && OUTPUT_WRITE_TOOLS.has(toolName) && rawTargetPath) {
-      let outputPath = rawTargetPath;
+    // 2. Same-turn verified first output artifact (`Write` / `Edit` / `MultiEdit` / `NotebookEdit`).
+    // Only writes strictly inside `workspaceRoot` AND bound to a task-declared `outputFiles` entry
+    // or dedicated `outputDirectories` subdirectory qualify as `first_output`.
+    if (OUTPUT_WRITE_TOOLS.has(toolName) && rawTargetPath) {
+      let normalizedWrite: ReturnType<typeof normalizeDesignPath> | undefined;
       try {
-        outputPath = normalizeDesignPath(rawTargetPath, opts.workspaceRoot).canonicalPath;
+        normalizedWrite = normalizeDesignPath(rawTargetPath, opts.workspaceRoot);
       } catch {
-        // Keep literal path if non-standard.
+        normalizedWrite = undefined;
       }
-      firstOutputWrite = {
-        toolName,
-        toolUseId,
-        outputPath,
-        callRowUuid: row.uuid,
-        resultRowUuid: res.row.uuid,
-      };
+      const displayPath = normalizedWrite?.canonicalPath ?? rawTargetPath;
+
+      if (isError) {
+        ignoredOutputs.push({
+          path: displayPath,
+          toolName,
+          toolUseId,
+          callRowUuid: row.uuid,
+          resultRowUuid: res.row.uuid,
+          reason: "failed_write",
+        });
+      } else if (
+        !normalizedWrite ||
+        !isCanonicalPathWithin(normalizedWrite.matchKey, workspaceRootNorm.matchKey)
+      ) {
+        ignoredOutputs.push({
+          path: displayPath,
+          toolName,
+          toolUseId,
+          callRowUuid: row.uuid,
+          resultRowUuid: res.row.uuid,
+          reason: "outside_workspace",
+        });
+      } else {
+        const matchesDeclaredFile = declaredOutputFileKeys.has(normalizedWrite.matchKey);
+        const matchesDeclaredDir = declaredOutputDirKeys.some((dirKey) =>
+          isStrictlyWithinCanonicalDir(normalizedWrite!.matchKey, dirKey),
+        );
+        if (matchesDeclaredFile || matchesDeclaredDir) {
+          if (!firstOutputWrite) {
+            firstOutputWrite = {
+              toolName,
+              toolUseId,
+              outputPath: normalizedWrite.canonicalPath,
+              callRowUuid: row.uuid,
+              resultRowUuid: res.row.uuid,
+            };
+          }
+        } else {
+          ignoredOutputs.push({
+            path: normalizedWrite.canonicalPath,
+            toolName,
+            toolUseId,
+            callRowUuid: row.uuid,
+            resultRowUuid: res.row.uuid,
+            reason: "not_task_output",
+          });
+        }
+      }
     }
   }
 
@@ -1084,10 +1164,13 @@ export function analyzeClaudeDesignTurn(
       rowUuid: firstOutputWrite.callRowUuid,
       resultRowUuid: firstOutputWrite.resultRowUuid,
       turnId: canonicalTurnId ?? input.uuid,
+      receiverCliSessionId: opts.cliSessionId,
+      receiverDesktopSessionId: opts.desktopSessionId,
       toolName: firstOutputWrite.toolName,
       toolUseId: firstOutputWrite.toolUseId,
       outputPath: firstOutputWrite.outputPath,
-      reason: `Verified same-turn ${firstOutputWrite.toolName} output (${firstOutputWrite.toolUseId}) to ${firstOutputWrite.outputPath}.`,
+      ...(ignoredOutputs.length > 0 ? { ignoredOutputs } : {}),
+      reason: `Verified same-turn task-associated ${firstOutputWrite.toolName} output (${firstOutputWrite.toolUseId}) to ${firstOutputWrite.outputPath}.`,
     };
   } else {
     // Inspect same-turn assistant text rows (on spine if closed, else all connected assistant rows).
@@ -1121,7 +1204,10 @@ export function analyzeClaudeDesignTurn(
         basis: "structured_design_decision",
         rowUuid: foundStructured.rowUuid,
         turnId: canonicalTurnId ?? input.uuid,
+        receiverCliSessionId: opts.cliSessionId,
+        receiverDesktopSessionId: opts.desktopSessionId,
         decisions: foundStructured.decisions,
+        ...(ignoredOutputs.length > 0 ? { ignoredOutputs } : {}),
         reason: `Concrete same-turn design decision recorded (${foundStructured.decisions.length} decision(s)).`,
       };
     } else if (foundNatural) {
@@ -1130,16 +1216,25 @@ export function analyzeClaudeDesignTurn(
         basis: "design_decision",
         rowUuid: foundNatural.rowUuid,
         turnId: canonicalTurnId ?? input.uuid,
+        receiverCliSessionId: opts.cliSessionId,
+        receiverDesktopSessionId: opts.desktopSessionId,
         excerpt: foundNatural.excerpt,
+        ...(ignoredOutputs.length > 0 ? { ignoredOutputs } : {}),
         reason: "Concrete same-turn design decision observed in receiver response.",
       };
     } else {
+      const ignoredNote =
+        ignoredOutputs.length > 0
+          ? ` Ignored ${ignoredOutputs.length} unrelated/failed write(s) not bound to a declared task output target.`
+          : "";
       designStarted = {
         observed: false,
+        ...(ignoredOutputs.length > 0 ? { ignoredOutputs } : {}),
         reason:
-          verifiedCount > 0
-            ? "Files were opened, but no concrete same-turn design decision or verified first output has been observed yet."
-            : "No concrete same-turn design decision or verified first output observed (acknowledgment or read-only reply is insufficient).",
+          (verifiedCount > 0
+            ? "Files were opened, but no adopted concrete same-turn design decision or verified task-associated first output has been observed yet."
+            : "No adopted concrete same-turn design decision or verified task-associated first output observed (acknowledgment, indecision, or unrelated write is insufficient).") +
+          ignoredNote,
       };
     }
   }

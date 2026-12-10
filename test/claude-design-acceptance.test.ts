@@ -832,10 +832,16 @@ test("Scenario 5: Design start stays empty on ack/pre-existing output, flips on 
   try {
     const svc = new BridgeService(outputLab.config);
     try {
+      const outPath = join(outputLab.workspaceA, "hud-proposal-v1.html");
       const started = await svc.startExistingHandoff({
         targetId: "claude-design",
         existingSession: { title: outputLab.chatA.title, expectedCwd: outputLab.workspaceA },
-        designTask: { requestId: "req-first-output", brief: "Draft first HUD proposal file", files: [] },
+        designTask: {
+          requestId: "req-first-output",
+          brief: "Draft first HUD proposal file",
+          files: [],
+          outputFiles: [outPath],
+        },
         waitBudgetMs: 0,
       });
       const sent = outputLab.readFakeState().sends[0]!;
@@ -850,7 +856,6 @@ test("Scenario 5: Design start stays empty on ack/pre-existing output, flips on 
       assert.equal(mid1.observed.claudeDesign?.milestones.turnClosed.observed, false);
 
       // Step 2: Same-turn successful Write produces first concrete output while turn is STILL OPEN!
-      const outPath = join(outputLab.workspaceA, "hud-proposal-v1.html");
       const w1 = outputLab.appendTool(outputLab.chatA, step1.ansUuid, turnId, "Write", {
         file_path: outPath,
         content: "<section class='hud'>v1</section>",
@@ -895,7 +900,7 @@ test("Scenario 6: Distinct diagnostics for permission mismatch, explicit rejecti
       assert.equal(waiting.lifecycleStatus, "running");
       const diag = waiting.observed.claudeDesign!.diagnosis;
       assert.equal(diag.category, "observed_permission_mismatch");
-      assert.equal(diag.permissionAssessment.status, "observed_mismatch");
+      assert.equal(diag.permissionAssessment.status, "default_mode_mismatch");
       assert.equal(diag.providerDroppedAssumed, false);
       assert.equal(diag.observerWaitExpired, true);
       assert.equal(waiting.observed.claudeDesign!.milestones.designStarted.observed, false);
@@ -1019,7 +1024,8 @@ test("Scenario 6: Distinct diagnostics for permission mismatch, explicit rejecti
         waitBudgetMs: 0,
       });
       assert.equal(res.lifecycleStatus, "running");
-      assert.equal(res.observed.claudeDesign?.diagnosis.category, "observed_permission_mismatch");
+      assert.equal(res.observed.claudeDesign?.diagnosis.category, "observed_permission_hold");
+      assert.equal(res.observed.claudeDesign?.diagnosis.permissionAssessment.status, "explicit_hold");
       assert.equal(res.observed.claudeDesign?.target.inboundPolicy, "hold");
       assert.equal(res.observed.claudeDesign?.milestones.designStarted.observed, false);
     } finally {
@@ -1064,7 +1070,14 @@ test("Cross-process concurrent CLI calls with identical requestId send at most o
         windowsHide: true,
       }).then((r) => JSON.parse(r.stdout) as HandoffResultEnvelopeV2);
 
-    const [p1, p2] = await Promise.all([invoke(), invoke()]);
+    const settled = await Promise.allSettled([invoke(), invoke()]);
+    for (const s of settled) {
+      if (s.status === "rejected") throw s.reason;
+    }
+    const [p1, p2] = settled.map((s) => (s as PromiseFulfilledResult<HandoffResultEnvelopeV2>).value) as [
+      HandoffResultEnvelopeV2,
+      HandoffResultEnvelopeV2,
+    ];
     assert.equal(p1.handoffId, p2.handoffId);
     assert.equal(lab.readFakeState().sends.length, 1);
 
@@ -1191,5 +1204,733 @@ test("CLI E2E: Normal operator CLI commands (sessions-list, session-read, claude
     assert.equal(lab.readFakeState().sends.length, 1);
   } finally {
     lab.cleanup();
+  }
+});
+
+test("Finding 1 (P1): same requestId rejects changed acceptanceCriteria or file label both in-flight and across SQLite re-open, preserves original, and keeps legacy records attachable by handoffId", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const lab = createDesignLab();
+  try {
+    const briefPath = join(lab.workspaceA, "brief.md");
+    const imgPath = join(lab.workspaceA, "hud.png");
+    writeFileSync(briefPath, "# Brief\n");
+    writeFileSync(imgPath, "PNG");
+
+    // Configure slight sender delay so Call 1 stays in-flight while conflicting Call 2 arrives.
+    lab.updateFakeState((s) => {
+      s.senderBehavior = { delayBeforeSendMs: 250 };
+    });
+
+    const baseRequest = {
+      targetId: "claude-design",
+      existingSession: {
+        title: lab.chatA.title,
+        sessionId: lab.chatA.desktopSessionId,
+        cliSessionId: lab.chatA.cliSessionId,
+        expectedCwd: lab.workspaceA,
+      },
+      designTask: {
+        requestId: "req-f1-criteria-and-label",
+        brief: "Inspect brief and HUD screenshot.",
+        files: [
+          { path: briefPath, kind: "brief" as const, label: "Ana brief" },
+          { path: imgPath, kind: "image" as const, label: "Mevcut HUD" },
+        ],
+        acceptanceCriteria: ["üst gezinme"],
+      },
+      waitBudgetMs: 0,
+    };
+
+    const svc1 = new BridgeService(lab.config);
+    let originalHandoffId = "";
+    let originalTurnId = "";
+    try {
+      // 1a. Concurrent in-flight: identical call coalesces; changed acceptanceCriteria & changed label both conflict!
+      const p1 = svc1.startExistingHandoff(baseRequest);
+      const pSame = svc1.startExistingHandoff(baseRequest);
+      const pChangedCriteria = svc1.startExistingHandoff({
+        ...baseRequest,
+        designTask: {
+          ...baseRequest.designTask,
+          acceptanceCriteria: ["yan gezinme"],
+        },
+      });
+      const pChangedLabel = svc1.startExistingHandoff({
+        ...baseRequest,
+        designTask: {
+          ...baseRequest.designTask,
+          files: [
+            { path: briefPath, kind: "brief", label: "Değiştirilmiş brief etiketi" },
+            { path: imgPath, kind: "image", label: "Mevcut HUD" },
+          ],
+        },
+      });
+
+      await assert.rejects(pChangedCriteria, /INVALID_CONTRACT_CONFLICT|acceptanceCriteria/);
+      await assert.rejects(pChangedLabel, /INVALID_CONTRACT_CONFLICT|label/);
+      const [res1, resSame] = await Promise.all([p1, pSame]);
+      assert.equal(res1.handoffId, resSame.handoffId);
+      assert.equal(res1.turnNumber, resSame.turnNumber);
+      assert.equal(res1.observed.claudeDesign!.turnId, resSame.observed.claudeDesign!.turnId);
+      originalHandoffId = res1.handoffId;
+      originalTurnId = res1.observed.claudeDesign!.turnId;
+      assert.equal(lab.readFakeState().sends.length, 1);
+    } finally {
+      await svc1.close();
+    }
+
+    // 1b. Second process opening SQLite: changed acceptanceCriteria or file label MUST conflict; identical returns same handoffId & turnId!
+    const svc2 = new BridgeService(lab.config);
+    try {
+      await assert.rejects(
+        svc2.startExistingHandoff({
+          ...baseRequest,
+          designTask: {
+            ...baseRequest.designTask,
+            acceptanceCriteria: ["yan gezinme"],
+          },
+        }),
+        /acceptanceCriteria/,
+      );
+      await assert.rejects(
+        svc2.startExistingHandoff({
+          ...baseRequest,
+          designTask: {
+            ...baseRequest.designTask,
+            files: [
+              { path: briefPath, kind: "brief", label: "Farklı etiket" },
+              { path: imgPath, kind: "image", label: "Mevcut HUD" },
+            ],
+          },
+        }),
+        /label/,
+      );
+
+      // Positive control: identical request returns original handoffId and turnId with 0 extra sends!
+      const identical = await svc2.startExistingHandoff(baseRequest);
+      assert.equal(identical.handoffId, originalHandoffId);
+      assert.equal(identical.observed.claudeDesign!.turnId, originalTurnId);
+      assert.equal(lab.readFakeState().sends.length, 1);
+
+      // Verify original stored prompt & contract were never altered.
+      const inspected = svc2.inspectHandoff({ handoffId: originalHandoffId });
+      assert.equal(inspected.handoffId, originalHandoffId);
+      assert.equal(inspected.observed.claudeDesign!.turnId, originalTurnId);
+    } finally {
+      await svc2.close();
+    }
+
+    // 1c. Legacy persisted v1 record missing full prompt contract: new start conflicts, original remains attachable by handoffId!
+    const { createHash } = await import("node:crypto");
+    const { normalizeDesignPath } = await import("../src/claude-design-paths.js");
+    const db = new DatabaseSync(join(lab.config.dataDir, "bridge-state.sqlite"));
+    try {
+      const row = db
+        .prepare("SELECT envelope_json FROM handoff_sessions WHERE handoff_id = ?")
+        .get(originalHandoffId) as { envelope_json: string };
+      const parsedEnv = JSON.parse(row.envelope_json) as { claudeDesign?: Record<string, unknown> };
+      delete parsedEnv.claudeDesign?.contractVersion;
+      delete parsedEnv.claudeDesign?.acceptanceCriteria;
+      delete parsedEnv.claudeDesign?.outputFiles;
+      delete parsedEnv.claudeDesign?.outputDirectories;
+      db.prepare("UPDATE handoff_sessions SET envelope_json = ? WHERE handoff_id = ?").run(
+        JSON.stringify(parsedEnv),
+        originalHandoffId,
+      );
+    } finally {
+      db.close();
+    }
+    const claimPrefix = join(
+      lab.controlDir,
+      "claude-design-" +
+        createHash("sha256")
+          .update(JSON.stringify([lab.chatA.cliSessionId, originalHandoffId, originalTurnId]))
+          .digest("hex"),
+    );
+    const claimObj = JSON.parse(readFileSync(claimPrefix + ".json", "utf8")) as {
+      target: { targetId: string; executable: string; executableArgs?: string[]; executableSha256?: string };
+      req: Record<string, unknown>;
+      fingerprint: string;
+    };
+    delete claimObj.req.contractVersion;
+    delete claimObj.req.outputFiles;
+    delete claimObj.req.outputDirectories;
+    const filesArr = claimObj.req.files as Array<{ matchKey: string; kind: string }>;
+    claimObj.fingerprint = createHash("sha256")
+      .update(
+        JSON.stringify([
+          claimObj.target.targetId,
+          claimObj.target.executable,
+          claimObj.target.executableArgs ?? [],
+          claimObj.target.executableSha256 ?? null,
+          claimObj.req.requestId,
+          claimObj.req.handoffId,
+          claimObj.req.turnId,
+          claimObj.req.desktopSessionId,
+          claimObj.req.cliSessionId,
+          claimObj.req.title,
+          normalizeDesignPath(String(claimObj.req.expectedCwd)).matchKey,
+          claimObj.req.parentSessionId,
+          claimObj.req.rootSessionId,
+          claimObj.req.promptText,
+          filesArr.map((f) => [f.matchKey, f.kind]),
+        ]),
+      )
+      .digest("hex");
+    writeFileSync(claimPrefix + ".json", JSON.stringify(claimObj));
+
+    const svc3 = new BridgeService(lab.config);
+    try {
+      await assert.rejects(
+        svc3.startExistingHandoff(baseRequest),
+        (err: unknown) =>
+          err instanceof Error &&
+          err.message.includes("lacks full prompt-contract fields") &&
+          err.message.includes(originalHandoffId),
+      );
+      const inspectedLegacy = svc3.inspectHandoff({ handoffId: originalHandoffId });
+      assert.equal(inspectedLegacy.handoffId, originalHandoffId);
+      const attachedLegacy = await svc3.attachHandoff({ handoffId: originalHandoffId, waitBudgetMs: 0 });
+      assert.equal(attachedLegacy.handoffId, originalHandoffId);
+      assert.equal(attachedLegacy.observed.claudeDesign!.turnId, originalTurnId);
+      assert.equal(lab.readFakeState().sends.length, 1);
+    } finally {
+      await svc3.close();
+    }
+  } finally {
+    lab.cleanup();
+  }
+});
+
+test("Finding 2 (P1): indecision, question, and ack turns close with designStarted=false; positive Turkish decision sets designStarted=true with provenance and does not leak to next turn", async () => {
+  const lab = createDesignLab();
+  try {
+    const svc = new BridgeService(lab.config);
+    try {
+      const runTurn = async (requestId: string, replyText: string) => {
+        const started = await svc.startExistingHandoff({
+          targetId: "claude-design",
+          existingSession: {
+            title: lab.chatA.title,
+            sessionId: lab.chatA.desktopSessionId,
+            cliSessionId: lab.chatA.cliSessionId,
+            expectedCwd: lab.workspaceA,
+          },
+          designTask: { requestId, brief: `Turn check for ${requestId}`, files: [] },
+          waitBudgetMs: 0,
+        });
+        const sends = lab.readFakeState().sends;
+        const sent = sends[sends.length - 1]!;
+        const { turnId, inputUuid } = lab.appendPeerTurnStart(lab.chatA, sent.msgId, sent.body);
+        const closed = lab.appendAssistantClose(lab.chatA, inputUuid, turnId, replyText, true);
+        const result = await svc.attachHandoff({ handoffId: started.handoffId, waitBudgetMs: 0 });
+        return { result, turnId, ansUuid: closed.ansUuid };
+      };
+
+      // Negative cases: each closes cleanly with designStarted=false
+      for (const [reqId, text] of [
+        ["req-f2-indecision", "Karar: Panel için henüz karar vermedim."],
+        ["req-f2-question", "Paneli sola mı taşısak?"],
+        ["req-f2-ack", "Aldım, başlıyorum."],
+      ] as const) {
+        const { result } = await runTurn(reqId, text);
+        assert.equal(result.lifecycleStatus, "settled");
+        assert.equal(result.observed.claudeDesign?.milestones.turnClosed.observed, true);
+        assert.equal(result.observed.claudeDesign?.milestones.designStarted.observed, false, `Expected false for "${text}"`);
+      }
+
+      // Positive control: concrete Turkish layout decision
+      const pos = await runTurn("req-f2-positive", "Durum rozetini sağ üst köşeye taşıyorum.");
+      assert.equal(pos.result.lifecycleStatus, "settled");
+      assert.equal(pos.result.observed.claudeDesign?.milestones.turnClosed.observed, true);
+      const ds = pos.result.observed.claudeDesign!.milestones.designStarted;
+      assert.equal(ds.observed, true);
+      assert.equal(ds.basis, "design_decision");
+      assert.equal(ds.receiverCliSessionId, lab.chatA.cliSessionId);
+      assert.equal(ds.receiverDesktopSessionId, lab.chatA.desktopSessionId);
+      assert.equal(ds.turnId, pos.turnId);
+      assert.equal(ds.rowUuid, pos.ansUuid);
+      assert.match(ds.excerpt ?? "", /Durum rozetini sağ üst köşeye taşıyorum/);
+
+      // Follow-up undecided turn MUST NOT inherit previous turn's positive designStarted!
+      const afterPos = await runTurn("req-f2-after-positive", "Karar: Panel için henüz karar vermedim.");
+      assert.equal(afterPos.result.lifecycleStatus, "settled");
+      assert.equal(afterPos.result.observed.claudeDesign?.milestones.turnClosed.observed, true);
+      assert.equal(afterPos.result.observed.claudeDesign?.milestones.designStarted.observed, false);
+    } finally {
+      await svc.close();
+    }
+  } finally {
+    lab.cleanup();
+  }
+});
+
+test("Finding 3 (P1): outside-workspace write, unrelated notes/status.txt, pre-existing draft, and failed Write stay false; declared output/hud-draft.svg Write and Edit produce first_output", async () => {
+  const lab = createDesignLab();
+  try {
+    const outDir = join(lab.workspaceA, "output");
+    const targetDraft = join(outDir, "hud-draft.svg");
+    const unrelatedNote = join(lab.workspaceA, "notes", "status.txt");
+    const outsideNote = join(lab.root, "outside-synthetic-note.txt");
+    mkdirSync(outDir, { recursive: true });
+    mkdirSync(join(lab.workspaceA, "notes"), { recursive: true });
+    // Pre-existing draft on disk before any turn!
+    writeFileSync(targetDraft, "<svg>pre-existing</svg>");
+
+    const svc = new BridgeService(lab.config);
+    try {
+      const startWithOutput = async (requestId: string) =>
+        svc.startExistingHandoff({
+          targetId: "claude-design",
+          existingSession: {
+            title: lab.chatA.title,
+            sessionId: lab.chatA.desktopSessionId,
+            cliSessionId: lab.chatA.cliSessionId,
+            expectedCwd: lab.workspaceA,
+          },
+          designTask: {
+            requestId,
+            brief: "Prepare HUD SVG draft in output/hud-draft.svg.",
+            files: [],
+            outputFiles: [targetDraft],
+            outputDirectories: [outDir],
+          },
+          waitBudgetMs: 0,
+        });
+
+      // 3a. Outside workspace write -> false
+      const sOutside = await startWithOutput("req-f3-outside");
+      let sent = lab.readFakeState().sends.at(-1)!;
+      let t = lab.appendPeerTurnStart(lab.chatA, sent.msgId, sent.body);
+      let w = lab.appendTool(lab.chatA, t.inputUuid, t.turnId, "Write", {
+        file_path: outsideNote,
+        content: "outside note",
+      });
+      lab.appendAssistantClose(lab.chatA, w.resultUuid, t.turnId, "Notu yazdım.", true);
+      const resOutside = await svc.attachHandoff({ handoffId: sOutside.handoffId, waitBudgetMs: 0 });
+      assert.equal(resOutside.observed.claudeDesign?.milestones.designStarted.observed, false);
+      assert.equal(resOutside.observed.claudeDesign?.milestones.designStarted.ignoredOutputs?.[0]?.reason, "outside_workspace");
+
+      // 3b. Unrelated workspace write notes/status.txt -> false
+      const sUnrelated = await startWithOutput("req-f3-notes");
+      sent = lab.readFakeState().sends.at(-1)!;
+      t = lab.appendPeerTurnStart(lab.chatA, sent.msgId, sent.body);
+      w = lab.appendTool(lab.chatA, t.inputUuid, t.turnId, "Write", {
+        file_path: unrelatedNote,
+        content: "status note",
+      });
+      lab.appendAssistantClose(lab.chatA, w.resultUuid, t.turnId, "Karar: Panel için henüz karar vermedim.", true);
+      const resUnrelated = await svc.attachHandoff({ handoffId: sUnrelated.handoffId, waitBudgetMs: 0 });
+      assert.equal(resUnrelated.observed.claudeDesign?.milestones.designStarted.observed, false);
+      assert.equal(resUnrelated.observed.claudeDesign?.milestones.designStarted.ignoredOutputs?.[0]?.reason, "not_task_output");
+
+      // 3c. Pre-existing draft on disk without same-turn Write/Edit -> false
+      const sPreexisting = await startWithOutput("req-f3-preexisting");
+      sent = lab.readFakeState().sends.at(-1)!;
+      t = lab.appendPeerTurnStart(lab.chatA, sent.msgId, sent.body);
+      lab.appendAssistantClose(lab.chatA, t.inputUuid, t.turnId, "Aldım, dosyaya baktım.", true);
+      const resPreexisting = await svc.attachHandoff({ handoffId: sPreexisting.handoffId, waitBudgetMs: 0 });
+      assert.equal(resPreexisting.observed.claudeDesign?.milestones.designStarted.observed, false);
+
+      // 3d. Failed Write to output/hud-draft.svg -> false
+      const sFailed = await startWithOutput("req-f3-failed-write");
+      sent = lab.readFakeState().sends.at(-1)!;
+      t = lab.appendPeerTurnStart(lab.chatA, sent.msgId, sent.body);
+      w = lab.appendTool(
+        lab.chatA,
+        t.inputUuid,
+        t.turnId,
+        "Write",
+        { file_path: targetDraft, content: "<svg>fail</svg>" },
+        { isError: true },
+      );
+      lab.appendAssistantClose(lab.chatA, w.resultUuid, t.turnId, "Yazma başarısız oldu.", true);
+      const resFailed = await svc.attachHandoff({ handoffId: sFailed.handoffId, waitBudgetMs: 0 });
+      assert.equal(resFailed.observed.claudeDesign?.milestones.designStarted.observed, false);
+      assert.equal(resFailed.observed.claudeDesign?.milestones.designStarted.ignoredOutputs?.[0]?.reason, "failed_write");
+
+      // 3e. Positive control (Write): same-turn successful Write to output/hud-draft.svg -> first_output!
+      const sWrite = await startWithOutput("req-f3-good-write");
+      sent = lab.readFakeState().sends.at(-1)!;
+      t = lab.appendPeerTurnStart(lab.chatA, sent.msgId, sent.body);
+      w = lab.appendTool(lab.chatA, t.inputUuid, t.turnId, "Write", {
+        file_path: "output/hud-draft.svg",
+        content: "<svg>draft v1</svg>",
+      });
+      lab.appendAssistantClose(lab.chatA, w.resultUuid, t.turnId, "Taslak oluşturuldu.", true);
+      const resWrite = await svc.attachHandoff({ handoffId: sWrite.handoffId, waitBudgetMs: 0 });
+      const dsWrite = resWrite.observed.claudeDesign!.milestones.designStarted;
+      assert.equal(dsWrite.observed, true);
+      assert.equal(dsWrite.basis, "first_output");
+      assert.equal(dsWrite.toolName, "Write");
+      assert.equal(dsWrite.toolUseId, w.toolUseId);
+      assert.equal(dsWrite.rowUuid, w.callUuid);
+      assert.equal(dsWrite.resultRowUuid, w.resultUuid);
+      assert.equal(dsWrite.outputPath?.toLowerCase(), targetDraft.toLowerCase());
+
+      // 3f. Positive control (Edit): same-turn successful Edit to output/hud-draft.svg -> first_output!
+      const sEdit = await startWithOutput("req-f3-good-edit");
+      sent = lab.readFakeState().sends.at(-1)!;
+      t = lab.appendPeerTurnStart(lab.chatA, sent.msgId, sent.body);
+      w = lab.appendTool(lab.chatA, t.inputUuid, t.turnId, "Edit", {
+        file_path: targetDraft,
+        old_string: "v1",
+        new_string: "v2",
+      });
+      lab.appendAssistantClose(lab.chatA, w.resultUuid, t.turnId, "Taslak güncellendi.", true);
+      const resEdit = await svc.attachHandoff({ handoffId: sEdit.handoffId, waitBudgetMs: 0 });
+      const dsEdit = resEdit.observed.claudeDesign!.milestones.designStarted;
+      assert.equal(dsEdit.observed, true);
+      assert.equal(dsEdit.basis, "first_output");
+      assert.equal(dsEdit.toolName, "Edit");
+      assert.equal(dsEdit.toolUseId, w.toolUseId);
+      assert.equal(dsEdit.rowUuid, w.callUuid);
+      assert.equal(dsEdit.resultRowUuid, w.resultUuid);
+      assert.equal(dsEdit.outputPath?.toLowerCase(), targetDraft.toLowerCase());
+    } finally {
+      await svc.close();
+    }
+  } finally {
+    lab.cleanup();
+  }
+});
+
+test("Finding 4 (P2): connection_failed and tls_cert_invalid report transport/TLS errors (never provider_reported_timeout), keep unproved delivery uncertain, and re-attach adds 0 sends across all 4 cases", async () => {
+  // 4a. connection_failed after grant (unproved delivery) -> transport_error + uncertain delivery (NOT provider_reported_timeout)
+  const connLab = createDesignLab();
+  try {
+    connLab.updateFakeState((s) => {
+      s.senderBehavior = { postGrantProviderError: "connection_failed" };
+    });
+    let handoffId = "";
+    const svc1 = new BridgeService(connLab.config);
+    try {
+      const res = await svc1.startExistingHandoff({
+        targetId: "claude-design",
+        existingSession: { title: connLab.chatA.title, expectedCwd: connLab.workspaceA },
+        designTask: { requestId: "req-f4-conn", brief: "Connection failed post-grant", files: [] },
+        waitBudgetMs: 0,
+      });
+      handoffId = res.handoffId;
+      assert.equal(res.lifecycleStatus, "uncertain");
+      const diag = res.observed.claudeDesign!.diagnosis;
+      assert.equal(diag.category, "delivery_outcome_unknown");
+      assert.notEqual(diag.category, "provider_reported_timeout");
+      assert.equal(diag.senderTransport.status, "transport_error");
+      assert.equal(diag.senderTransport.errorCode, "provider_connection");
+      assert.equal(diag.deliveryOutcome.status, "uncertain");
+      assert.equal(connLab.readFakeState().sends.length, 1);
+    } finally {
+      await svc1.close();
+    }
+    const svc2 = new BridgeService(connLab.config);
+    try {
+      const re = await svc2.attachHandoff({ handoffId, waitBudgetMs: 0 });
+      assert.equal(re.lifecycleStatus, "uncertain");
+      assert.equal(re.observed.claudeDesign!.diagnosis.senderTransport.status, "transport_error");
+      assert.equal(re.observed.claudeDesign!.diagnosis.deliveryOutcome.status, "uncertain");
+      assert.equal(connLab.readFakeState().sends.length, 1);
+    } finally {
+      await svc2.close();
+    }
+  } finally {
+    connLab.cleanup();
+  }
+
+  // 4b. tls_cert_invalid (post-grant unproved AND pre-grant fenced) -> tls_error (NEVER provider_reported_timeout)
+  const tlsLab = createDesignLab();
+  try {
+    tlsLab.updateFakeState((s) => {
+      s.senderBehavior = { postGrantProviderError: "tls_cert_invalid" };
+    });
+    let tlsPostHandoffId = "";
+    const svc1 = new BridgeService(tlsLab.config);
+    try {
+      const res = await svc1.startExistingHandoff({
+        targetId: "claude-design",
+        existingSession: { title: tlsLab.chatA.title, expectedCwd: tlsLab.workspaceA },
+        designTask: { requestId: "req-f4-tls-post", brief: "TLS cert invalid post-grant", files: [] },
+        waitBudgetMs: 0,
+      });
+      tlsPostHandoffId = res.handoffId;
+      assert.equal(res.lifecycleStatus, "uncertain");
+      const diag = res.observed.claudeDesign!.diagnosis;
+      assert.equal(diag.category, "delivery_outcome_unknown");
+      assert.notEqual(diag.category, "provider_reported_timeout");
+      assert.equal(diag.senderTransport.status, "tls_error");
+      assert.equal(diag.senderTransport.errorCode, "provider_tls_error");
+      assert.equal(diag.deliveryOutcome.status, "uncertain");
+      assert.equal(tlsLab.readFakeState().sends.length, 1);
+    } finally {
+      await svc1.close();
+    }
+    const svc2 = new BridgeService(tlsLab.config);
+    try {
+      const re = await svc2.attachHandoff({ handoffId: tlsPostHandoffId, waitBudgetMs: 0 });
+      assert.equal(re.lifecycleStatus, "uncertain");
+      assert.equal(re.observed.claudeDesign!.diagnosis.senderTransport.status, "tls_error");
+      assert.equal(re.observed.claudeDesign!.diagnosis.deliveryOutcome.status, "uncertain");
+      assert.equal(tlsLab.readFakeState().sends.length, 1);
+    } finally {
+      await svc2.close();
+    }
+  } finally {
+    tlsLab.cleanup();
+  }
+
+  // 4b-pre. Pre-grant TLS error is fenced unsent with sender_transport_error (not timeout!)
+  const preTlsLab = createDesignLab();
+  try {
+    preTlsLab.updateFakeState((s) => {
+      s.senderBehavior = { preSendProviderError: "tls_cert_invalid" };
+    });
+    const svcPre = new BridgeService(preTlsLab.config);
+    try {
+      const preTls = await svcPre.startExistingHandoff({
+        targetId: "claude-design",
+        existingSession: { title: preTlsLab.chatA.title, expectedCwd: preTlsLab.workspaceA },
+        designTask: { requestId: "req-f4-tls-pre", brief: "TLS cert invalid pre-grant", files: [] },
+        waitBudgetMs: 0,
+      });
+      assert.equal(preTls.lifecycleStatus, "failed");
+      assert.equal(preTls.observed.claudeDesign!.diagnosis.category, "sender_transport_error");
+      assert.notEqual(preTls.observed.claudeDesign!.diagnosis.category, "provider_reported_timeout");
+      assert.equal(preTls.observed.claudeDesign!.diagnosis.senderTransport.status, "tls_error");
+      assert.equal(preTls.observed.claudeDesign!.diagnosis.deliveryOutcome.status, "confirmed_unsent");
+      assert.equal(preTlsLab.readFakeState().sends.length, 0);
+      await svcPre.attachHandoff({ handoffId: preTls.handoffId, waitBudgetMs: 0 });
+      assert.equal(preTlsLab.readFakeState().sends.length, 0);
+    } finally {
+      await svcPre.close();
+    }
+  } finally {
+    preTlsLab.cleanup();
+  }
+
+  // 4c. Explicit SendMessage provider delivery timeout -> ONLY case producing provider_reported_timeout!
+  const toLab = createDesignLab();
+  try {
+    toLab.updateFakeState((s) => {
+      s.senderBehavior = { timeoutSend: true };
+    });
+    let toHandoffId = "";
+    const svc1 = new BridgeService(toLab.config);
+    try {
+      const res = await svc1.startExistingHandoff({
+        targetId: "claude-design",
+        existingSession: { title: toLab.chatA.title, expectedCwd: toLab.workspaceA },
+        designTask: { requestId: "req-f4-send-timeout", brief: "Explicit SendMessage timeout", files: [] },
+        waitBudgetMs: 0,
+      });
+      toHandoffId = res.handoffId;
+      assert.equal(res.lifecycleStatus, "uncertain");
+      const diag = res.observed.claudeDesign!.diagnosis;
+      assert.equal(diag.category, "provider_reported_timeout");
+      assert.equal(diag.senderTransport.status, "sender_timeout");
+      assert.equal(diag.senderTransport.errorCode, "provider_send_timeout");
+      assert.equal(diag.deliveryOutcome.status, "provider_reported_timeout");
+      assert.equal(toLab.readFakeState().sends.length, 1);
+    } finally {
+      await svc1.close();
+    }
+    const svc2 = new BridgeService(toLab.config);
+    try {
+      const re = await svc2.attachHandoff({ handoffId: toHandoffId, waitBudgetMs: 0 });
+      assert.equal(re.observed.claudeDesign!.diagnosis.category, "provider_reported_timeout");
+      assert.equal(toLab.readFakeState().sends.length, 1);
+    } finally {
+      await svc2.close();
+    }
+  } finally {
+    toLab.cleanup();
+  }
+
+  // 4d. Local observer waitBudgetMs expiry -> stays trackable, NOT provider_reported_timeout, re-attach adds 0 sends!
+  const waitLab = createDesignLab();
+  try {
+    let waitHandoffId = "";
+    const svc1 = new BridgeService(waitLab.config);
+    try {
+      const res = await svc1.startExistingHandoff({
+        targetId: "claude-design",
+        existingSession: { title: waitLab.chatA.title, expectedCwd: waitLab.workspaceA },
+        designTask: { requestId: "req-f4-observer-wait", brief: "Observer wait budget expiry", files: [] },
+        waitBudgetMs: 0,
+      });
+      waitHandoffId = res.handoffId;
+      assert.equal(res.lifecycleStatus, "running");
+      const diag = res.observed.claudeDesign!.diagnosis;
+      assert.equal(diag.category, "awaiting_receiver_delivery");
+      assert.equal(diag.senderTransport.status, "ok");
+      assert.equal(diag.deliveryOutcome.status, "accepted_awaiting_receiver");
+      assert.equal(diag.observerWaitExpired, true);
+      assert.equal(diag.providerDroppedAssumed, false);
+      assert.equal(waitLab.readFakeState().sends.length, 1);
+    } finally {
+      await svc1.close();
+    }
+    const svc2 = new BridgeService(waitLab.config);
+    try {
+      const re = await svc2.attachHandoff({ handoffId: waitHandoffId, waitBudgetMs: 0 });
+      assert.equal(re.handoffId, waitHandoffId);
+      assert.equal(re.lifecycleStatus, "running");
+      assert.equal(re.observed.claudeDesign!.diagnosis.category, "awaiting_receiver_delivery");
+      assert.equal(waitLab.readFakeState().sends.length, 1);
+    } finally {
+      await svc2.close();
+    }
+  } finally {
+    waitLab.cleanup();
+  }
+});
+
+test("Finding 5 (P2): explicit hold, explicit refuse, default mode mismatch, and unverified wait produce distinct outcomes with accurate Desktop guidance and recover held message on re-attach", async () => {
+  const forbiddenDesktopPopupRe =
+    /check for a held.*approval|approve only|click approve|approval button|waiting for approval|onay düğmesi|onay penceresinde onay/i;
+  const forbiddenGlobalBroadenRe = /broaden global permissions to|set user settings.*accept|run \/config/i;
+
+  const assertCommonGuidance = (
+    res: HandoffResultEnvelopeV2,
+    chat: { title: string; desktopSessionId: string; cliSessionId: string },
+  ) => {
+    const diag = res.observed.claudeDesign!.diagnosis;
+    assert.equal(diag.targetChat.title, chat.title);
+    assert.equal(diag.targetChat.desktopSessionId, chat.desktopSessionId);
+    assert.equal(diag.targetChat.cliSessionId, chat.cliSessionId);
+    assert.ok(diag.operatorAction, "Expected operatorAction guidance");
+    assert.ok(diag.operatorAction!.includes(chat.title));
+    assert.ok(diag.operatorAction!.includes(chat.cliSessionId));
+    assert.ok(diag.operatorAction!.includes(res.handoffId));
+    assert.ok(diag.reattachCommand.includes(res.handoffId));
+    assert.doesNotMatch(diag.operatorAction!, forbiddenDesktopPopupRe);
+    assert.doesNotMatch(diag.summary, forbiddenDesktopPopupRe);
+    assert.doesNotMatch(diag.operatorAction!, forbiddenGlobalBroadenRe);
+    assert.match(diag.operatorAction!, /Claude Desktop cannot|cannot display|cannot show/i);
+  };
+
+  // 5a. Explicit hold -> observed_permission_hold + later message appearance recovered cleanly with sends === 1
+  const holdLab = createDesignLab({ chatAInboundPolicy: "hold" });
+  try {
+    let holdHandoffId = "";
+    const svc1 = new BridgeService(holdLab.config);
+    try {
+      const res = await svc1.startExistingHandoff({
+        targetId: "claude-design",
+        existingSession: { title: holdLab.chatA.title, expectedCwd: holdLab.workspaceA },
+        designTask: { requestId: "req-f5-hold", brief: "Explicit hold check", files: [] },
+        waitBudgetMs: 0,
+      });
+      holdHandoffId = res.handoffId;
+      assert.equal(res.lifecycleStatus, "running");
+      const diag = res.observed.claudeDesign!.diagnosis;
+      assert.equal(diag.category, "observed_permission_hold");
+      assert.equal(diag.permissionAssessment.status, "explicit_hold");
+      assert.equal(res.observed.claudeDesign!.milestones.designStarted.observed, false);
+      assertCommonGuidance(res, holdLab.chatA);
+    } finally {
+      await svc1.close();
+    }
+    // Original held message later arrives in receiver turn after per-chat hold is released!
+    const sent = holdLab.readFakeState().sends[0]!;
+    const { turnId, inputUuid } = holdLab.appendPeerTurnStart(holdLab.chatA, sent.msgId, sent.body);
+    holdLab.appendAssistantClose(holdLab.chatA, inputUuid, turnId, "Durum rozetini sağ üst köşeye taşıyorum.", true);
+    const svc2 = new BridgeService(holdLab.config);
+    try {
+      const recovered = await svc2.attachHandoff({ handoffId: holdHandoffId, waitBudgetMs: 0 });
+      assert.equal(recovered.lifecycleStatus, "settled");
+      assert.equal(recovered.observed.claudeDesign!.diagnosis.category, "completed");
+      assert.equal(recovered.observed.claudeDesign!.milestones.designStarted.observed, true);
+      assert.equal(holdLab.readFakeState().sends.length, 1);
+    } finally {
+      await svc2.close();
+    }
+  } finally {
+    holdLab.cleanup();
+  }
+
+  // 5b. Explicit refuse -> observed_permission_refuse (distinct from hold and mismatch!)
+  const refuseLab = createDesignLab({ chatAInboundPolicy: "refuse" });
+  try {
+    const svc = new BridgeService(refuseLab.config);
+    try {
+      const res = await svc.startExistingHandoff({
+        targetId: "claude-design",
+        existingSession: { title: refuseLab.chatA.title, expectedCwd: refuseLab.workspaceA },
+        designTask: { requestId: "req-f5-refuse", brief: "Explicit refuse check", files: [] },
+        waitBudgetMs: 0,
+      });
+      const diag = res.observed.claudeDesign!.diagnosis;
+      assert.equal(diag.category, "observed_permission_refuse");
+      assert.equal(diag.permissionAssessment.status, "explicit_refuse");
+      assert.equal(res.observed.claudeDesign!.milestones.designStarted.observed, false);
+      assertCommonGuidance(res, refuseLab.chatA);
+      assert.equal(refuseLab.readFakeState().sends.length, 1);
+    } finally {
+      await svc.close();
+    }
+  } finally {
+    refuseLab.cleanup();
+  }
+
+  // 5c. Default mode-class mismatch (bypassPermissions vs prompting sender) -> observed_permission_mismatch + recovery
+  const mismatchLab = createDesignLab({ chatAPermissionMode: "bypassPermissions" });
+  try {
+    let mismatchHandoffId = "";
+    const svc1 = new BridgeService(mismatchLab.config);
+    try {
+      const res = await svc1.startExistingHandoff({
+        targetId: "claude-design",
+        existingSession: { title: mismatchLab.chatA.title, expectedCwd: mismatchLab.workspaceA },
+        designTask: { requestId: "req-f5-mismatch", brief: "Default mode mismatch check", files: [] },
+        waitBudgetMs: 0,
+      });
+      mismatchHandoffId = res.handoffId;
+      const diag = res.observed.claudeDesign!.diagnosis;
+      assert.equal(diag.category, "observed_permission_mismatch");
+      assert.equal(diag.permissionAssessment.status, "default_mode_mismatch");
+      assert.equal(res.observed.claudeDesign!.milestones.designStarted.observed, false);
+      assertCommonGuidance(res, mismatchLab.chatA);
+    } finally {
+      await svc1.close();
+    }
+    const sent = mismatchLab.readFakeState().sends[0]!;
+    const { turnId, inputUuid } = mismatchLab.appendPeerTurnStart(mismatchLab.chatA, sent.msgId, sent.body);
+    mismatchLab.appendAssistantClose(mismatchLab.chatA, inputUuid, turnId, "Durum rozetini sağ üst köşeye taşıyorum.", true);
+    const svc2 = new BridgeService(mismatchLab.config);
+    try {
+      const recovered = await svc2.attachHandoff({ handoffId: mismatchHandoffId, waitBudgetMs: 0 });
+      assert.equal(recovered.lifecycleStatus, "settled");
+      assert.equal(recovered.observed.claudeDesign!.milestones.designStarted.observed, true);
+      assert.equal(mismatchLab.readFakeState().sends.length, 1);
+    } finally {
+      await svc2.close();
+    }
+  } finally {
+    mismatchLab.cleanup();
+  }
+
+  // 5d. Unverified wait -> awaiting_receiver_delivery / possible_unconfirmed (NOT definite refusal or drop!)
+  const unverifiedLab = createDesignLab();
+  try {
+    const svc = new BridgeService(unverifiedLab.config);
+    try {
+      const res = await svc.startExistingHandoff({
+        targetId: "claude-design",
+        existingSession: { title: unverifiedLab.chatA.title, expectedCwd: unverifiedLab.workspaceA },
+        designTask: { requestId: "req-f5-unverified", brief: "Unverified wait check", files: [] },
+        waitBudgetMs: 0,
+      });
+      const diag = res.observed.claudeDesign!.diagnosis;
+      assert.equal(diag.category, "awaiting_receiver_delivery");
+      assert.equal(diag.permissionAssessment.status, "possible_unconfirmed");
+      assert.equal(diag.providerDroppedAssumed, false);
+      assert.equal(diag.observerWaitExpired, true);
+      assertCommonGuidance(res, unverifiedLab.chatA);
+      assert.equal(unverifiedLab.readFakeState().sends.length, 1);
+    } finally {
+      await svc.close();
+    }
+  } finally {
+    unverifiedLab.cleanup();
   }
 });
