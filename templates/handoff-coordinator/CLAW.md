@@ -2,7 +2,6 @@
 schemaVersion: 1
 categories:
   - engineering
-  - operations
 agent:
   id: handoff-coordinator
   name: Handoff Coordinator
@@ -41,7 +40,7 @@ skills:
   - path: workspace/skills/autonomous-handoff
 plugins:
   - ref: "@mertbasar0/clawhandoff"
-    version: "0.2.0"
+    version: "0.2.1"
 ---
 
 # Handoff Coordinator

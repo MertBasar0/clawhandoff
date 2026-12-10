@@ -66,7 +66,7 @@ function formatToolError(err: unknown) {
 export function createBridgeMcpServer(service: BridgeService): McpServer {
   const server = new McpServer({
     name: "clawhandoff",
-    version: "0.2.0",
+    version: "0.2.1",
   });
 
   server.registerPrompt(

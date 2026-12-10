@@ -240,7 +240,7 @@ function ended(stream: Readable | null): Promise<void> {
 }
 
 export class ChromeChat {
-  private readonly client = new Client({ name: "clawhandoff-browser", version: "0.2.0" });
+  private readonly client = new Client({ name: "clawhandoff-browser", version: "0.2.1" });
   private readonly route: ReturnType<typeof parseBrowserSessionRoute>;
   private connected?: Promise<void>;
   /** Advances whenever Chrome DevTools MCP may have renumbered its tabs. */

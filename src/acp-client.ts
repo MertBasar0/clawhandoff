@@ -221,7 +221,7 @@ export class AcpSessionClient {
           protocolVersion: 1,
           clientInfo: {
             name: "clawhandoff",
-            version: "0.2.0",
+            version: "0.2.1",
           },
           clientCapabilities: {
             fs: {
