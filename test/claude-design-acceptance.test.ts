@@ -1940,3 +1940,211 @@ test("Finding 5 (P2): explicit hold, explicit refuse, default mode mismatch, and
     unverifiedLab.cleanup();
   }
 });
+
+test("Design Canvas (Yapılar -> Tasarım) end-to-end: activates bcd2878f container, diagnoses MCP approval pause, settles canvas_output on attach, and enforces requestId contract equality", async () => {
+  const lab = createDesignLab({ chatAPermissionMode: "acceptEdits" });
+  try {
+    const briefFile = join(lab.workspaceA, "brief.md");
+    writeFileSync(briefFile, "# Design Brief\nChoose shell architecture.\n");
+
+    let handoffId = "";
+    const svc1 = new BridgeService(lab.config);
+    try {
+      const started = await svc1.startExistingHandoff({
+        targetId: "claude-design",
+        existingSession: { title: lab.chatA.title, expectedCwd: lab.workspaceA },
+        designTask: {
+          requestId: "req-design-canvas-1",
+          title: "Odak Sahnesi Kabuk Kararı",
+          brief: "Read brief and publish canvas.",
+          files: [{ path: briefFile, kind: "brief" }],
+          designCanvas: true,
+        },
+        waitBudgetMs: 0,
+      });
+      handoffId = started.handoffId;
+      assert.equal(lab.readFakeState().sends.length, 1);
+      assert(
+        lab.readFakeState().sends[0]!.body.includes(
+          '"slug":"bcd2878f-a88d-4094-a616-8e39d8a5fd8a"',
+        ),
+      );
+      assert.equal(started.observed.claudeDesign?.milestones.designCanvas?.requested, true);
+      assert.equal(started.observed.claudeDesign?.milestones.designCanvas?.containerCreated, false);
+
+      // Idempotent retry with identical designCanvas succeeds with 0 extra sends
+      const idempotent = await svc1.startExistingHandoff({
+        targetId: "claude-design",
+        existingSession: { title: lab.chatA.title, expectedCwd: lab.workspaceA },
+        designTask: {
+          requestId: "req-design-canvas-1",
+          title: "Odak Sahnesi Kabuk Kararı",
+          brief: "Read brief and publish canvas.",
+          files: [{ path: briefFile, kind: "brief" }],
+          designCanvas: { enabled: true },
+        },
+        waitBudgetMs: 0,
+      });
+      assert.equal(idempotent.handoffId, handoffId);
+      assert.equal(lab.readFakeState().sends.length, 1);
+    } finally {
+      await svc1.close();
+    }
+
+    // Reopen SQLite from a second service instance and verify contract conflicts on designCanvas mismatches (0 extra sends)
+    const svc2 = new BridgeService(lab.config);
+    try {
+      await assert.rejects(
+        () =>
+          svc2.startExistingHandoff({
+            targetId: "claude-design",
+            existingSession: { title: lab.chatA.title, expectedCwd: lab.workspaceA },
+            designTask: {
+              requestId: "req-design-canvas-1",
+              title: "Odak Sahnesi Kabuk Kararı",
+              brief: "Read brief and publish canvas.",
+              files: [{ path: briefFile, kind: "brief" }],
+              designCanvas: false,
+            },
+            waitBudgetMs: 0,
+          }),
+        /INVALID_CONTRACT_CONFLICT|different designCanvas/i,
+      );
+
+      await assert.rejects(
+        () =>
+          svc2.startExistingHandoff({
+            targetId: "claude-design",
+            existingSession: { title: lab.chatA.title, expectedCwd: lab.workspaceA },
+            designTask: {
+              requestId: "req-design-canvas-1",
+              title: "Odak Sahnesi Kabuk Kararı",
+              brief: "Read brief and publish canvas.",
+              files: [{ path: briefFile, kind: "brief" }],
+              designCanvas: { enabled: true, title: "Different Canvas Title" },
+            },
+            waitBudgetMs: 0,
+          }),
+        /INVALID_CONTRACT_CONFLICT|different designCanvas/i,
+      );
+      assert.equal(lab.readFakeState().sends.length, 1);
+
+      // Simulate receiver arriving at create_from_type MCP permission prompt (unmatched tool_use)
+      const sent = lab.readFakeState().sends[0]!;
+      const { turnId, inputUuid } = lab.appendPeerTurnStart(lab.chatA, sent.msgId, sent.body);
+      const pendingCallUuid = randomUUID();
+      appendFileSync(
+        lab.chatA.transcriptFile,
+        JSON.stringify({
+          type: "assistant",
+          sessionId: lab.chatA.cliSessionId,
+          uuid: pendingCallUuid,
+          parentUuid: inputUuid,
+          turnPromptId: turnId,
+          message: {
+            id: "msg_pending_mcp",
+            stop_reason: "tool_use",
+            content: [
+              {
+                type: "tool_use",
+                id: "toolu_mcp_create",
+                name: "mcp__claude-artifacts__create_from_type",
+                input: {
+                  slug: "bcd2878f-a88d-4094-a616-8e39d8a5fd8a",
+                  title: "Odak Sahnesi Kabuk Kararı",
+                },
+              },
+            ],
+          },
+        }) + "\n",
+      );
+
+      const waitingObs = await svc2.attachHandoff({ handoffId, waitBudgetMs: 0 });
+      assert.equal(waitingObs.lifecycleStatus, "running");
+      assert(
+        waitingObs.observed.claudeDesign?.missingEvidence.includes(
+          "awaiting_desktop_mcp_tool_permission",
+        ),
+      );
+      assert.match(
+        waitingObs.observed.claudeDesign?.diagnosis.operatorAction ?? "",
+        /mcp__claude-artifacts__create_from_type.*Always allow/i,
+      );
+
+      // User approves MCP prompt -> create_from_type result, Read brief, publish_files, and turn close
+      const createResUuid = randomUUID();
+      appendFileSync(
+        lab.chatA.transcriptFile,
+        JSON.stringify({
+          type: "user",
+          sessionId: lab.chatA.cliSessionId,
+          uuid: createResUuid,
+          parentUuid: pendingCallUuid,
+          sourceToolAssistantUUID: pendingCallUuid,
+          promptId: turnId,
+          turnPromptId: turnId,
+          message: {
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "toolu_mcp_create",
+                content: JSON.stringify({
+                  slug: "art-uuid-1",
+                  url: "https://claude.ai/artifact/TestCanvas1",
+                  version: "v1",
+                }),
+              },
+            ],
+          },
+        }) + "\n",
+      );
+
+      const readStep = lab.appendTool(
+        lab.chatA,
+        createResUuid,
+        turnId,
+        "Read",
+        { file_path: briefFile },
+        { resultContent: "# Design Brief" },
+      );
+      const pubStep = lab.appendTool(
+        lab.chatA,
+        readStep.resultUuid,
+        turnId,
+        "mcp__claude-artifacts__publish_files",
+        {
+          slug: "art-uuid-1",
+          mode: "patch",
+          files: [{ as: "project/Main.dc.html", path: join(lab.workspaceA, "Main.dc.html") }],
+        },
+        {
+          resultContent: JSON.stringify({
+            slug: "art-uuid-1",
+            url: "https://claude.ai/artifact/TestCanvas1",
+            version: "v2",
+            own_file_count: 1,
+          }),
+        },
+      );
+      lab.appendAssistantClose(lab.chatA, pubStep.resultUuid, turnId, "Published canvas.", true);
+
+      const settled = await svc2.attachHandoff({ handoffId, waitBudgetMs: 0 });
+      assert.equal(settled.lifecycleStatus, "settled");
+      assert.equal(settled.orchestratorDirective.action, "COMPLETE");
+      assert.equal(settled.observed.claudeDesign?.milestones.filesOpened.verifiedCount, 1);
+      assert.equal(settled.observed.claudeDesign?.milestones.designCanvas?.containerCreated, true);
+      assert.equal(settled.observed.claudeDesign?.milestones.designCanvas?.filesPublished, true);
+      assert.equal(
+        settled.observed.claudeDesign?.milestones.designCanvas?.artifactUrl,
+        "https://claude.ai/artifact/TestCanvas1",
+      );
+      assert.equal(settled.observed.claudeDesign?.milestones.designStarted.observed, true);
+      assert.equal(settled.observed.claudeDesign?.milestones.designStarted.basis, "canvas_output");
+      assert.equal(lab.readFakeState().sends.length, 1);
+    } finally {
+      await svc2.close();
+    }
+  } finally {
+    lab.cleanup();
+  }
+});

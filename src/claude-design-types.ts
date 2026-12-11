@@ -2,6 +2,24 @@ import type { ClaudeSenderStop } from "./claude-sender-stop.js";
 
 export type DesignFileKind = "brief" | "html" | "image" | "file";
 
+/** Official Claude Desktop "Yapılar -> Tasarım" (Artifacts -> Design) template type slug. */
+export const CLAUDE_DESIGN_ARTIFACT_TYPE_SLUG = "bcd2878f-a88d-4094-a616-8e39d8a5fd8a";
+
+export type ClaudeDesignCanvasInput =
+  | boolean
+  | {
+      enabled?: boolean;
+      title?: string;
+      typeSlug?: string;
+    };
+
+export interface NormalizedDesignCanvasConfig {
+  enabled: true;
+  title: string;
+  explicitTitle?: string;
+  typeSlug: string;
+}
+
 export type DesignFileAccessKind =
   | "file_read"
   | "image_read"
@@ -94,6 +112,8 @@ export interface ClaudeDesignContract {
   outputFiles?: NormalizedDesignOutputTarget[];
   /** Optional dedicated design-output directories whose writes qualify for `first_output`. */
   outputDirectories?: NormalizedDesignOutputTarget[];
+  /** Optional "Yapılar -> Tasarım" (`mcp__claude-artifacts__create_from_type`) Design Canvas activation contract. */
+  designCanvas?: NormalizedDesignCanvasConfig;
 }
 
 export interface ClaudeSessionSummary {
@@ -186,7 +206,7 @@ export interface IgnoredDesignWrite {
 
 export interface DesignStartEvidence {
   observed: boolean;
-  basis?: "first_output" | "structured_design_decision" | "design_decision";
+  basis?: "first_output" | "canvas_output" | "structured_design_decision" | "design_decision";
   rowUuid?: string;
   resultRowUuid?: string;
   turnId?: string;
@@ -195,10 +215,33 @@ export interface DesignStartEvidence {
   toolName?: string;
   toolUseId?: string;
   outputPath?: string;
+  artifactSlug?: string;
+  artifactUrl?: string;
   decisions?: DesignStartDecision[];
   excerpt?: string;
   ignoredOutputs?: IgnoredDesignWrite[];
   reason: string;
+}
+
+export interface DesignCanvasEvidence {
+  requested: boolean;
+  expectedTypeSlug?: string;
+  containerCreated: boolean;
+  filesPublished: boolean;
+  typeSlug?: string;
+  artifactSlug?: string;
+  artifactUrl?: string;
+  title?: string;
+  version?: string;
+  publishedFilesCount?: number;
+  createToolUseId?: string;
+  createCallRowUuid?: string;
+  createResultRowUuid?: string;
+  publishToolUseId?: string;
+  publishCallRowUuid?: string;
+  publishResultRowUuid?: string;
+  pendingApprovalToolName?: string;
+  pendingApprovalToolUseId?: string;
 }
 
 export interface ClaudeDesignMilestones {
@@ -220,6 +263,7 @@ export interface ClaudeDesignMilestones {
   };
   filesOpened: FileEvidenceSummary;
   designStarted: DesignStartEvidence;
+  designCanvas?: DesignCanvasEvidence;
   turnClosed: {
     observed: boolean;
     providerTurnId?: string;

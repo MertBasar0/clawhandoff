@@ -42,7 +42,9 @@ import type {
   ClaudeDesignStage,
   ClaudeDesktopTargetConfig,
   ClaudeSessionSummary,
+  DesignCanvasEvidence,
   ExistingSessionSelector,
+  NormalizedDesignCanvasConfig,
   NormalizedDesignFile,
   NormalizedDesignOutputTarget,
   ReceiverDeliveryOutcome,
@@ -696,6 +698,7 @@ export interface ClaudeDesignSendRequest {
   files: NormalizedDesignFile[];
   outputFiles?: NormalizedDesignOutputTarget[];
   outputDirectories?: NormalizedDesignOutputTarget[];
+  designCanvas?: NormalizedDesignCanvasConfig;
   controlDirectory: string;
   metadataFile: string;
   transcriptFile: string;
@@ -730,6 +733,7 @@ function claimFingerprint(
         req.files.map((f) => [f.matchKey, f.kind, f.label ?? ""]),
         (req.outputFiles ?? []).map((o) => o.matchKey),
         (req.outputDirectories ?? []).map((d) => d.matchKey),
+        req.designCanvas ? [req.designCanvas.typeSlug, req.designCanvas.title] : null,
       ]),
     );
   }
@@ -1297,6 +1301,7 @@ export function buildLocalPreSendRefusalObservation(params: {
     inboundPolicy?: "accept" | "hold" | "refuse" | "unset";
   };
   files: NormalizedDesignFile[];
+  designCanvas?: NormalizedDesignCanvasConfig;
   reason: string;
   operatorAction?: string;
   configPath?: string;
@@ -1345,6 +1350,16 @@ export function buildLocalPreSendRefusalObservation(params: {
         observed: false,
         reason: "Local pre-send check refused dispatch before sending any message.",
       },
+      ...(params.designCanvas
+        ? {
+            designCanvas: {
+              requested: true,
+              expectedTypeSlug: params.designCanvas.typeSlug,
+              containerCreated: false,
+              filesPublished: false,
+            },
+          }
+        : {}),
       turnClosed: { observed: false },
     },
     lastVerifiedStage: "local_refused",
@@ -1448,6 +1463,16 @@ export async function observeClaudeDesignTask(
             observed: false,
             reason: "No sender claim or receiver turn has been observed.",
           },
+          ...(req.designCanvas
+            ? {
+                designCanvas: {
+                  requested: true,
+                  expectedTypeSlug: req.designCanvas.typeSlug,
+                  containerCreated: false,
+                  filesPublished: false,
+                },
+              }
+            : {}),
           turnClosed: { observed: false },
         },
         lastVerifiedStage: "none",
@@ -1572,9 +1597,21 @@ export async function observeClaudeDesignTask(
     trackedFiles: req.files,
     outputFiles: req.outputFiles,
     outputDirectories: req.outputDirectories,
+    designCanvas: req.designCanvas,
     completedTurnsBefore: claim.receiver.completedTurns,
     metadataAfter: metaAfter,
   });
+
+  const effectiveDesignCanvas: DesignCanvasEvidence | undefined =
+    turnAnalysis.designCanvas ??
+    (req.designCanvas
+      ? {
+          requested: true,
+          expectedTypeSlug: req.designCanvas.typeSlug,
+          containerCreated: false,
+          filesPublished: false,
+        }
+      : undefined);
 
   const effectiveMessageId = sentRaw?.providerMessageId ?? turnAnalysis.recoveredProviderMessageId;
   const senderAcceptedObserved = Boolean(sentRaw || turnAnalysis.requestVisible);
@@ -1606,6 +1643,7 @@ export async function observeClaudeDesignTask(
     },
     filesOpened: turnAnalysis.filesOpened,
     designStarted: turnAnalysis.designStarted,
+    ...(effectiveDesignCanvas ? { designCanvas: effectiveDesignCanvas } : {}),
     turnClosed: {
       observed: turnAnalysis.turnClosed,
       ...(turnAnalysis.turnClosed
@@ -1648,6 +1686,12 @@ export async function observeClaudeDesignTask(
     missingEvidence.push(
       `files_awaiting_evidence (${turnAnalysis.filesOpened.pendingCount}/${turnAnalysis.filesOpened.totalCount})`,
     );
+  }
+  if (req.designCanvas && !effectiveDesignCanvas?.containerCreated) {
+    missingEvidence.push("design_canvas_container_not_created");
+  }
+  if (effectiveDesignCanvas?.pendingApprovalToolName) {
+    missingEvidence.push("awaiting_desktop_mcp_tool_permission");
   }
   if (!turnAnalysis.designStarted.observed) {
     missingEvidence.push("no_concrete_design_decision_or_first_output");
@@ -1762,9 +1806,13 @@ export async function observeClaudeDesignTask(
     const designPart = turnAnalysis.designStarted.observed
       ? `design started (${turnAnalysis.designStarted.basis})`
       : "awaiting concrete design decision or verified task-associated output";
+    const pendingMcpTool = effectiveDesignCanvas?.pendingApprovalToolName;
+    const mcpWaitNote = pendingMcpTool
+      ? `; awaiting interactive Claude Desktop MCP tool permission for ${pendingMcpTool}`
+      : "";
     diagnosis = {
       category: "receiver_turn_in_progress",
-      summary: `Request is visible in "${req.title}" (turn in progress): ${filePart}; ${designPart}; awaiting clean turn closure.`,
+      summary: `Request is visible in "${req.title}" (turn in progress): ${filePart}; ${designPart}${mcpWaitNote}; awaiting clean turn closure.`,
       senderTransport: okSenderTransport,
       deliveryOutcome: {
         status: "visible_in_receiver",
@@ -1776,7 +1824,9 @@ export async function observeClaudeDesignTask(
       observerWaitExpired,
       providerDroppedAssumed: false,
       ...(stopInfo ? { providerStop: stopInfo } : {}),
-      operatorAction: `No resend needed for ${targetChatTag}. Continue observing via ${reattachCommand}.`,
+      operatorAction: pendingMcpTool
+        ? `Target chat ${targetChatTag} has invoked ${pendingMcpTool} and is waiting for MCP tool permission in Claude Desktop. Approve (or choose "Always allow" if intended for this chat) in Claude Desktop without resending, then continue observing via ${reattachCommand}.`
+        : `No resend needed for ${targetChatTag}. Continue observing via ${reattachCommand}.`,
       reattachCommand,
       reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
     };
@@ -2311,6 +2361,7 @@ export function compileClaudeDesignPrompt(params: {
   acceptanceCriteria?: string[];
   outputFiles?: NormalizedDesignOutputTarget[];
   outputDirectories?: NormalizedDesignOutputTarget[];
+  designCanvas?: NormalizedDesignCanvasConfig;
 }): string {
   const fileLines = params.files.map((f, idx) => {
     const kindLabel =
@@ -2328,6 +2379,19 @@ export function compileClaudeDesignPrompt(params: {
   const sections = [
     `Design Handoff Task (handoffId: ${params.handoffId}, requestId: ${params.requestId})`,
     `Workspace Root: ${params.workspaceRoot}`,
+  ];
+
+  if (params.designCanvas?.enabled) {
+    sections.push(
+      "",
+      "Design Artifact Container (Yapılar -> Tasarım):",
+      '- Load the Claude Artifacts MCP tools first via ToolSearch with query "select:mcp__claude-artifacts__create_from_type,mcp__claude-artifacts__publish_files,mcp__claude-artifacts__read_file,mcp__claude-artifacts__list_files,mcp__claude-artifacts__edit_version".',
+      `- Activate the official Design container by calling mcp__claude-artifacts__create_from_type with {"slug":${JSON.stringify(params.designCanvas.typeSlug)},"title":${JSON.stringify(params.designCanvas.title)}} (or the Artifact tool with type_url ${JSON.stringify(`https://claude.ai/code/artifact/${params.designCanvas.typeSlug}`)} if create_from_type is unavailable).`,
+      "- Follow the returned Design type references (craft.md, format.md, view-state.md) and publish your design boards into that container via mcp__claude-artifacts__publish_files / mcp__claude-artifacts__edit_version.",
+    );
+  }
+
+  sections.push(
     "",
     "Brief:",
     params.brief.trim(),
@@ -2337,9 +2401,9 @@ export function compileClaudeDesignPrompt(params: {
     "",
     "Progress & Output Expectations:",
     "- Open the relevant files above with Read before making design decisions.",
-    "- Do not reply with only an acknowledgment (e.g. 'received'/'starting') as your complete design response; once you begin designing, state your concrete design decision (for example, which element moves where and why) or produce your first concrete output file in a designated output target.",
+    "- Do not reply with only an acknowledgment (e.g. 'received'/'starting') as your complete design response; once you begin designing, state your concrete design decision (for example, which element moves where and why), publish to the Design Artifact Container when enabled, or produce your first concrete output file in a designated output target.",
     "- Optional machine-readable decision block: ```design-decision\\n{\"decisions\":[{\"element\":\"...\",\"action\":\"...\",\"from\":\"...\",\"to\":\"...\",\"rationale\":\"...\"}]}\\n```",
-  ];
+  );
 
   if (
     (params.outputFiles && params.outputFiles.length > 0) ||

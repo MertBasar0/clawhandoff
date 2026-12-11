@@ -35,6 +35,7 @@ export {
 } from "./claude-design-transcript.js";
 export {
   inferDesignFileKind,
+  normalizeDesignCanvasConfig,
   normalizeDesignFiles,
   normalizeDesignPath,
   sameCanonicalPath,

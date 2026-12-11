@@ -7,6 +7,7 @@ import { githubCloneUrl, parseCandidateRef, type CandidateRefLocation } from "./
 import {
   discoverMetadataFiles,
   locateTranscriptFile,
+  normalizeDesignCanvasConfig,
   normalizeDesignFiles,
   normalizeDesignOutputDirectories,
   normalizeDesignOutputFiles,
@@ -23,6 +24,7 @@ import {
   type ClaudeDesignSendRequest,
 } from "./claude-design-session.js";
 import type {
+  ClaudeDesignCanvasInput,
   ClaudeDesignContract,
   ClaudeDesktopTargetConfig,
   ClaudeSessionSummary,
@@ -112,6 +114,7 @@ interface IncomingDesignRequestSpec {
   acceptanceCriteria: string[];
   rawOutputFiles: string[];
   rawOutputDirectories: string[];
+  rawDesignCanvas?: ClaudeDesignCanvasInput;
   envelope?: Record<string, unknown>;
 }
 
@@ -860,6 +863,25 @@ export class BridgeService {
       bound.outputDirectories ?? [],
       incoming,
     );
+
+    const expectedFallbackTitle = incoming.taskTitle ?? `Design handoff: ${bound.chatTitle}`;
+    const incomingCanvas = normalizeDesignCanvasConfig(
+      incoming.rawDesignCanvas,
+      expectedFallbackTitle,
+    );
+    const boundCanvas = bound.designCanvas;
+    if (
+      Boolean(incomingCanvas) !== Boolean(boundCanvas) ||
+      (incomingCanvas &&
+        boundCanvas &&
+        (incomingCanvas.typeSlug !== boundCanvas.typeSlug ||
+          incomingCanvas.title !== boundCanvas.title))
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" already exists with different designCanvas settings.`,
+      );
+    }
   }
 
   private assertInFlightDesignRequestMatches(
@@ -970,6 +992,26 @@ export class BridgeService {
         `Concurrent call with requestId "${incoming.requestId}" carries a different envelope contract.`,
       );
     }
+    const commonFallbackTitle =
+      first.taskTitle ??
+      (first.selector.title ? `Design handoff: ${first.selector.title.trim()}` : "Design Canvas");
+    const firstCanvas = normalizeDesignCanvasConfig(first.rawDesignCanvas, commonFallbackTitle);
+    const incomingCanvas = normalizeDesignCanvasConfig(
+      incoming.rawDesignCanvas,
+      commonFallbackTitle,
+    );
+    if (
+      Boolean(firstCanvas) !== Boolean(incomingCanvas) ||
+      (firstCanvas &&
+        incomingCanvas &&
+        (firstCanvas.typeSlug !== incomingCanvas.typeSlug ||
+          firstCanvas.title !== incomingCanvas.title))
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Concurrent call with requestId "${incoming.requestId}" carries different designCanvas settings.`,
+      );
+    }
   }
 
   private assertExistingDesignRequestMatches(
@@ -1022,6 +1064,7 @@ export class BridgeService {
     const rawOutputDirectories = params.designTask
       ? (params.designTask.outputDirectories ?? [])
       : (params.outputDirectories ?? []);
+    const rawDesignCanvas = params.designTask?.designCanvas ?? params.designCanvas;
     const taskTitle = params.designTask ? params.designTask.title : params.envelope?.title;
     const targetFp = targetFingerprint(target);
 
@@ -1037,6 +1080,7 @@ export class BridgeService {
       acceptanceCriteria,
       rawOutputFiles,
       rawOutputDirectories,
+      ...(rawDesignCanvas !== undefined ? { rawDesignCanvas } : {}),
       ...(params.envelope ? { envelope: params.envelope as unknown as Record<string, unknown> } : {}),
     };
 
@@ -1095,6 +1139,7 @@ export class BridgeService {
       acceptanceCriteria,
       rawOutputFiles,
       rawOutputDirectories,
+      rawDesignCanvas,
       taskTitle,
     } = incoming;
 
@@ -1128,6 +1173,10 @@ export class BridgeService {
       rawOutputDirectories,
       workspaceRoot,
     );
+    const normalizedDesignCanvas = normalizeDesignCanvasConfig(
+      rawDesignCanvas,
+      taskTitle ?? `Design handoff: ${summary.title}`,
+    );
 
     const designContract: ClaudeDesignContract = {
       kind: "claude_design",
@@ -1145,6 +1194,7 @@ export class BridgeService {
       acceptanceCriteria,
       outputFiles: normalizedOutputFiles,
       outputDirectories: normalizedOutputDirectories,
+      ...(normalizedDesignCanvas ? { designCanvas: normalizedDesignCanvas } : {}),
     };
     inFlightEntry.resolvedContract = designContract;
 
@@ -1211,6 +1261,7 @@ export class BridgeService {
       acceptanceCriteria,
       outputFiles: normalizedOutputFiles,
       outputDirectories: normalizedOutputDirectories,
+      ...(normalizedDesignCanvas ? { designCanvas: normalizedDesignCanvas } : {}),
     });
 
     const reqFp = contractFingerprint({
@@ -1506,6 +1557,7 @@ export class BridgeService {
       files: contract.files,
       ...(contract.outputFiles ? { outputFiles: contract.outputFiles } : {}),
       ...(contract.outputDirectories ? { outputDirectories: contract.outputDirectories } : {}),
+      ...(contract.designCanvas ? { designCanvas: contract.designCanvas } : {}),
       controlDirectory,
       metadataFile,
       transcriptFile,

@@ -100,13 +100,22 @@ npx clawhandoff handoff-attach --config bridge.json --handoff-id hoff_<id> --wai
 npx clawhandoff handoff-inspect --config bridge.json --handoff-id hoff_<id>
 ```
 
-Inline flags on `claude-design-send` also accept `--criterion <text>`, `--output-file <path>`, and `--output-dir <dir>` (repeatable).
+Inline flags on `claude-design-send` also accept `--criterion <text>`, `--output-file <path>`, `--output-dir <dir>` (repeatable), plus `--design-canvas`, `--design-canvas-title <title>`, and `--design-canvas-slug <slug>` to wake the official Claude Design (`Yapılar -> Tasarım`, default slug `bcd2878f-a88d-4094-a616-8e39d8a5fd8a`) container inside any ordinary Claude Desktop Code tab.
+
+## Activating the Claude Design (`Yapılar -> Tasarım`) Container in Any Desktop Tab
+
+Every Claude Desktop Code tab carries the deferred `mcp__claude-artifacts__*` tools, even when the tab was opened as an ordinary Code session rather than from the **Artifacts -> Design** (`Yapılar -> Tasarım`) template card. Setting `designTask.designCanvas: true` (or `{ enabled: true, title?: "...", typeSlug?: "..." }`, or passing `--design-canvas` on the CLI):
+
+1. Injects the official Design container bootstrap instructions (`ToolSearch` + `mcp__claude-artifacts__create_from_type` with slug `bcd2878f-a88d-4094-a616-8e39d8a5fd8a`) into the compiled handoff prompt.
+2. Verifies same-turn tool-result evidence under `milestones.designCanvas` (`containerCreated`, `filesPublished`, `artifactSlug`, `artifactUrl`, `version`, `publishedFilesCount`, `createToolUseId`, `publishToolUseId`).
+3. Detects when the target chat pauses on an interactive Claude Desktop MCP tool permission prompt (`pendingApprovalToolName`, `missingEvidence: ["awaiting_desktop_mcp_tool_permission"]`) and guides the operator to approve / "Always allow" in that chat tab and re-attach without resending.
+4. Treats a verified same-turn `mcp__claude-artifacts__publish_files` or `mcp__claude-artifacts__edit_version` result on the Design Canvas as concrete `designStarted` evidence (`basis: "canvas_output"`), while an empty `create_from_type` scaffold call alone does not inflate `designStarted`.
 
 ## Idempotency & Contract Equality
 
 Each existing-chat design handoff tracks one native Claude turn. Use `bridge_handoff_attach` to observe that turn after a disconnect. To send a follow-up design brief to the same chat, start a new handoff with a new `requestId`.
 
-Repeating `requestId` (either concurrently in-flight or after reopening SQLite from another process) is idempotent **only** when every field shaping the dispatched prompt and task contract matches identically: target, chat binding, `workspaceRoot`, `taskTitle`, `brief`, every file's canonical path + `kind` + `label`, `acceptanceCriteria`, `outputFiles`, and `outputDirectories`. Any mismatch throws `INVALID_CONTRACT_CONFLICT` without sending a second message. Legacy persisted records that lack complete prompt-contract fields cannot be matched by new `startExistingHandoff` calls and remain inspectable/trackable directly via `bridge_handoff_attach({ handoffId })`.
+Repeating `requestId` (either concurrently in-flight or after reopening SQLite from another process) is idempotent **only** when every field shaping the dispatched prompt and task contract matches identically: target, chat binding, `workspaceRoot`, `taskTitle`, `brief`, every file's canonical path + `kind` + `label`, `acceptanceCriteria`, `outputFiles`, `outputDirectories`, and `designCanvas`. Any mismatch throws `INVALID_CONTRACT_CONFLICT` without sending a second message. Legacy persisted records that lack complete prompt-contract fields cannot be matched by new `startExistingHandoff` calls and remain inspectable/trackable directly via `bridge_handoff_attach({ handoffId })`.
 
 ## Observed Milestones & Diagnostics
 

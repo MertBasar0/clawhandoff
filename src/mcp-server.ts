@@ -189,7 +189,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
     {
       title: "Start Design Handoff to Existing Claude Desktop Code Session",
       description:
-        "Verifies an allowlisted open Claude Desktop Code chat by title/ID and expected workspace immediately before sending a brief and local file paths at most once. Tracks sender acceptance, receiver turn visibility, per-file Read/HTML evidence, concrete design start, turn closure, and delivery/permission diagnostics. Never uses UI focus/keyboard/mouse/clipboard automation or broadens global permissions.",
+        "Verifies an allowlisted open Claude Desktop Code chat by title/ID and expected workspace immediately before sending a brief and local file paths at most once. Optionally activates the official Claude Design ('Yapılar -> Tasarım', slug bcd2878f-a88d-4094-a616-8e39d8a5fd8a) artifact container inside any Desktop Code tab via designCanvas. Tracks sender acceptance, receiver turn visibility, per-file Read/HTML evidence, Design Canvas activation/publication, concrete design start, turn closure, and delivery/permission diagnostics. Never uses UI focus/keyboard/mouse/clipboard automation or broadens global permissions.",
       inputSchema: {
         targetId: z.string().min(1).max(64),
         existingSession: StartExistingHandoffInputSchema._def.schema.shape.existingSession,
@@ -199,6 +199,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
         workspaceRoot: StartExistingHandoffInputSchema._def.schema.shape.workspaceRoot,
         outputFiles: StartExistingHandoffInputSchema._def.schema.shape.outputFiles,
         outputDirectories: StartExistingHandoffInputSchema._def.schema.shape.outputDirectories,
+        designCanvas: StartExistingHandoffInputSchema._def.schema.shape.designCanvas,
         waitBudgetMs: StartExistingHandoffInputSchema._def.schema.shape.waitBudgetMs,
       },
     },

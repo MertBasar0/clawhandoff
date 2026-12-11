@@ -211,6 +211,17 @@ export const DesignFileInputSchema = z.union([
     .strict(),
 ]);
 
+export const DesignCanvasInputSchema = z.union([
+  z.boolean(),
+  z
+    .object({
+      enabled: z.boolean().optional(),
+      title: safeText(1, 160).optional(),
+      typeSlug: safeText(3, 128).optional(),
+    })
+    .strict(),
+]);
+
 export const ClaudeDesignTaskInputSchema = z
   .object({
     requestId: safeText(1, 128),
@@ -221,6 +232,7 @@ export const ClaudeDesignTaskInputSchema = z
     acceptanceCriteria: z.array(safeText(1, 1_000)).max(30).optional(),
     outputFiles: z.array(safeText(1, 1_024)).max(32).optional(),
     outputDirectories: z.array(safeText(1, 1_024)).max(16).optional(),
+    designCanvas: DesignCanvasInputSchema.optional(),
   })
   .strict();
 
@@ -234,6 +246,7 @@ export const StartExistingHandoffInputSchema = z
     workspaceRoot: safeText(1, 1_024).optional(),
     outputFiles: z.array(safeText(1, 1_024)).max(32).optional(),
     outputDirectories: z.array(safeText(1, 1_024)).max(16).optional(),
+    designCanvas: DesignCanvasInputSchema.optional(),
     waitBudgetMs: WaitBudgetMsSchema.optional(),
   })
   .strict()

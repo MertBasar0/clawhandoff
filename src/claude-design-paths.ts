@@ -3,11 +3,14 @@ import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, rea
 import { basename, extname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BridgeError } from "./types.js";
-import type {
-  ClaudeDesignFileSpec,
-  DesignFileKind,
-  NormalizedDesignFile,
-  NormalizedDesignOutputTarget,
+import {
+  CLAUDE_DESIGN_ARTIFACT_TYPE_SLUG,
+  type ClaudeDesignCanvasInput,
+  type ClaudeDesignFileSpec,
+  type DesignFileKind,
+  type NormalizedDesignCanvasConfig,
+  type NormalizedDesignFile,
+  type NormalizedDesignOutputTarget,
 } from "./claude-design-types.js";
 
 const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
@@ -222,6 +225,41 @@ export function normalizeDesignOutputDirectories(
     });
   }
   return result;
+}
+
+/**
+ * Normalizes optional `designCanvas` input (`true` or `{ enabled?, title?, typeSlug? }`) into
+ * a deterministic contract shape so any Claude Desktop Code tab wakes the official "Yapılar -> Tasarım"
+ * container (`bcd2878f-a88d-4094-a616-8e39d8a5fd8a` by default).
+ */
+export function normalizeDesignCanvasConfig(
+  input: ClaudeDesignCanvasInput | undefined,
+  fallbackTitle: string,
+): NormalizedDesignCanvasConfig | undefined {
+  if (input === undefined || input === false) return undefined;
+  if (typeof input === "object" && input.enabled === false) return undefined;
+  const explicitTitle =
+    typeof input === "object" && input.title !== undefined ? input.title.trim() : undefined;
+  if (explicitTitle !== undefined && explicitTitle.length === 0) {
+    throw new BridgeError("INVALID_INPUT", "designCanvas.title must not be empty when specified.");
+  }
+  const typeSlug =
+    typeof input === "object" && input.typeSlug !== undefined
+      ? input.typeSlug.trim()
+      : CLAUDE_DESIGN_ARTIFACT_TYPE_SLUG;
+  if (!typeSlug || !/^[A-Za-z0-9._-]{3,128}$/.test(typeSlug)) {
+    throw new BridgeError(
+      "INVALID_INPUT",
+      `Invalid designCanvas.typeSlug "${typeSlug}". Expected an alphanumeric/UUID artifact type slug.`,
+    );
+  }
+  const title = explicitTitle ?? (fallbackTitle.trim() || "Design Canvas");
+  return {
+    enabled: true,
+    title,
+    ...(explicitTitle !== undefined ? { explicitTitle } : {}),
+    typeSlug,
+  };
 }
 
 export function inferDesignFileKind(

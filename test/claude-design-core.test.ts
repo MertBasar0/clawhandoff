@@ -10,9 +10,11 @@ import {
   sameCanonicalPath,
 } from "../src/claude-design-paths.js";
 import {
+  buildClaudeDesignEnvelope,
   claudeExistingPeer,
   claudeListedAddress,
   claudeSenderPermissions,
+  compileClaudeDesignPrompt,
   fenceClaudePregrant,
 } from "../src/claude-design-session.js";
 import {
@@ -876,4 +878,289 @@ test("real --sender-hook subprocess validates Unicode payload + preview, rejects
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
+});
+
+test("Design Canvas (Yapılar -> Tasarım): prompt bootstrap, pending MCP approval, parallel create+Read batch, and canvas_output evidence", () => {
+  const cliSessionId = randomUUID();
+  const desktopSessionId = `local_${randomUUID()}`;
+  const msgId = randomUUID();
+  const workspaceRoot = "E:\\workspace\\hud";
+  const briefPath = "E:\\workspace\\hud\\brief.md";
+  const files = normalizeDesignFiles([{ path: briefPath, kind: "brief" }], workspaceRoot);
+  const canvasCfg = {
+    enabled: true as const,
+    title: "PR Radar Odak Sahnesi",
+    typeSlug: "bcd2878f-a88d-4094-a616-8e39d8a5fd8a",
+  };
+
+  const promptText = compileClaudeDesignPrompt({
+    handoffId: "hoff_canvas_1",
+    requestId: "req_canvas_1",
+    brief: "Design the shell layout.",
+    workspaceRoot,
+    files,
+    designCanvas: canvasCfg,
+  });
+  assert(promptText.includes("mcp__claude-artifacts__create_from_type"));
+  assert(promptText.includes('"slug":"bcd2878f-a88d-4094-a616-8e39d8a5fd8a"'));
+  assert(promptText.includes('"title":"PR Radar Odak Sahnesi"'));
+
+  const expectedEnvelope = buildClaudeDesignEnvelope("req_canvas_1", promptText);
+  const wrapped = `<cross-session-message from="sender#1" from-name="sender" from-mode="prompting">\n${expectedEnvelope}\n</cross-session-message>`;
+  const turnId = randomUUID();
+  const inputUuid = randomUUID();
+  const peerRow = {
+    type: "user",
+    sessionId: cliSessionId,
+    uuid: inputUuid,
+    parentUuid: null,
+    isMeta: true,
+    permissionMode: "acceptEdits",
+    turnPromptId: turnId,
+    origin: {
+      kind: "peer",
+      from: "sender#1",
+      name: "sender",
+      verifiedLocal: true,
+      fromMode: "prompting",
+      msg_id: msgId,
+      body: expectedEnvelope,
+    },
+    message: { content: PEER_PREFIX + wrapped + PEER_SUFFIX },
+  };
+
+  // 1) Pending MCP approval (unmatched create_from_type tool_use while turn is still open)
+  const createCallUuid = randomUUID();
+  const batchMsgId = "msg_batch_1";
+  const batchReqId = "req_batch_1";
+  const createCallRow = {
+    type: "assistant",
+    sessionId: cliSessionId,
+    uuid: createCallUuid,
+    parentUuid: inputUuid,
+    turnPromptId: turnId,
+    requestId: batchReqId,
+    apiBlockIndex: 0,
+    message: {
+      id: batchMsgId,
+      stop_reason: "tool_use",
+      content: [
+        {
+          type: "tool_use",
+          id: "toolu_create_1",
+          name: "mcp__claude-artifacts__create_from_type",
+          input: { slug: canvasCfg.typeSlug, title: canvasCfg.title },
+        },
+      ],
+    },
+  };
+
+  const pendingObs = analyzeClaudeDesignTurn({
+    lines: [peerRow, createCallRow],
+    cliSessionId,
+    desktopSessionId,
+    expectedEnvelope,
+    expectedMessageId: msgId,
+    workspaceRoot,
+    trackedFiles: files,
+    designCanvas: canvasCfg,
+    completedTurnsBefore: 1,
+    metadataAfter: { completedTurns: 1, lastAssistantUuid: null, lastAssistantCliSessionId: null },
+  });
+  assert.equal(pendingObs.designCanvas?.requested, true);
+  assert.equal(pendingObs.designCanvas?.containerCreated, false);
+  assert.equal(
+    pendingObs.designCanvas?.pendingApprovalToolName,
+    "mcp__claude-artifacts__create_from_type",
+  );
+  assert.equal(pendingObs.designStarted.observed, false);
+
+  // 2) Parallel batch (create_from_type + Read) completes without publish_files yet -> containerCreated=true, designStarted=false!
+  const readCallUuid = randomUUID();
+  const readCallRow = {
+    type: "assistant",
+    sessionId: cliSessionId,
+    uuid: readCallUuid,
+    parentUuid: createCallUuid,
+    turnPromptId: turnId,
+    requestId: batchReqId,
+    apiBlockIndex: 1,
+    message: {
+      id: batchMsgId,
+      stop_reason: "tool_use",
+      content: [{ type: "tool_use", id: "toolu_read_1", name: "Read", input: { file_path: briefPath } }],
+    },
+  };
+  const createResUuid = randomUUID();
+  const createResRow = {
+    type: "user",
+    sessionId: cliSessionId,
+    uuid: createResUuid,
+    parentUuid: createCallUuid,
+    sourceToolAssistantUUID: createCallUuid,
+    promptId: turnId,
+    turnPromptId: turnId,
+    message: {
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "toolu_create_1",
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                slug: "40ffe54c-ffd2-4b56-bef0-06cfb0188751",
+                url: "https://claude.ai/artifact/92XuBonMCrr6vzh5ndxTtc",
+                version: "1796965290-4b62",
+                title: canvasCfg.title,
+              }),
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const readResUuid = randomUUID();
+  const readResRow = {
+    type: "user",
+    sessionId: cliSessionId,
+    uuid: readResUuid,
+    parentUuid: readCallUuid,
+    sourceToolAssistantUUID: readCallUuid,
+    promptId: turnId,
+    turnPromptId: turnId,
+    message: {
+      content: [{ type: "tool_result", tool_use_id: "toolu_read_1", content: "# Brief" }],
+    },
+  };
+
+  const midObs = analyzeClaudeDesignTurn({
+    lines: [peerRow, createCallRow, readCallRow, createResRow, readResRow],
+    cliSessionId,
+    desktopSessionId,
+    expectedEnvelope,
+    expectedMessageId: msgId,
+    workspaceRoot,
+    trackedFiles: files,
+    designCanvas: canvasCfg,
+    completedTurnsBefore: 1,
+    metadataAfter: { completedTurns: 1, lastAssistantUuid: null, lastAssistantCliSessionId: null },
+  });
+  assert.equal(midObs.filesOpened.verifiedCount, 1);
+  assert.equal(midObs.designCanvas?.containerCreated, true);
+  assert.equal(midObs.designCanvas?.filesPublished, false);
+  assert.equal(midObs.designCanvas?.artifactSlug, "40ffe54c-ffd2-4b56-bef0-06cfb0188751");
+  assert.equal(midObs.designStarted.observed, false);
+
+  // 3) publish_files on the created container + turn close -> containerCreated=true (preserved via parallel batch sibling!), filesPublished=true, designStarted.basis="canvas_output"
+  const pubCallUuid = randomUUID();
+  const pubResUuid = randomUUID();
+  const endUuid = randomUUID();
+  const stopUuid = randomUUID();
+  const closedLines = [
+    peerRow,
+    createCallRow,
+    readCallRow,
+    createResRow,
+    readResRow,
+    {
+      type: "assistant",
+      sessionId: cliSessionId,
+      uuid: pubCallUuid,
+      parentUuid: readResUuid,
+      turnPromptId: turnId,
+      message: {
+        id: "msg_pub_1",
+        stop_reason: "tool_use",
+        content: [
+          {
+            type: "tool_use",
+            id: "toolu_pub_1",
+            name: "mcp__claude-artifacts__publish_files",
+            input: {
+              slug: "40ffe54c-ffd2-4b56-bef0-06cfb0188751",
+              mode: "patch",
+              files: [{ as: "project/Main.dc.html", path: "E:\\workspace\\hud\\Main.dc.html" }],
+            },
+          },
+        ],
+      },
+    },
+    {
+      type: "user",
+      sessionId: cliSessionId,
+      uuid: pubResUuid,
+      parentUuid: pubCallUuid,
+      sourceToolAssistantUUID: pubCallUuid,
+      promptId: turnId,
+      turnPromptId: turnId,
+      message: {
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "toolu_pub_1",
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  slug: "40ffe54c-ffd2-4b56-bef0-06cfb0188751",
+                  url: "https://claude.ai/artifact/92XuBonMCrr6vzh5ndxTtc",
+                  version: "1796965483-8995",
+                  own_file_count: 2,
+                }),
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      type: "assistant",
+      sessionId: cliSessionId,
+      uuid: endUuid,
+      parentUuid: pubResUuid,
+      turnPromptId: turnId,
+      message: {
+        id: "msg_final_canvas",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "Tuval yayınlandı." }],
+      },
+    },
+    {
+      type: "system",
+      sessionId: cliSessionId,
+      uuid: stopUuid,
+      parentUuid: endUuid,
+      turnPromptId: turnId,
+      subtype: "stop_hook_summary",
+      hookErrors: [],
+      preventedContinuation: false,
+    },
+  ];
+
+  const closedObs = analyzeClaudeDesignTurn({
+    lines: closedLines,
+    cliSessionId,
+    desktopSessionId,
+    expectedEnvelope,
+    expectedMessageId: msgId,
+    workspaceRoot,
+    trackedFiles: files,
+    designCanvas: canvasCfg,
+    completedTurnsBefore: 1,
+    metadataAfter: {
+      completedTurns: 2,
+      lastAssistantUuid: endUuid,
+      lastAssistantCliSessionId: cliSessionId,
+    },
+  });
+  assert.equal(closedObs.turnClosed, true);
+  assert.equal(closedObs.filesOpened.verifiedCount, 1);
+  assert.equal(closedObs.designCanvas?.containerCreated, true);
+  assert.equal(closedObs.designCanvas?.filesPublished, true);
+  assert.equal(closedObs.designCanvas?.artifactUrl, "https://claude.ai/artifact/92XuBonMCrr6vzh5ndxTtc");
+  assert.equal(closedObs.designCanvas?.publishedFilesCount, 2);
+  assert.equal(closedObs.designStarted.observed, true);
+  assert.equal(closedObs.designStarted.basis, "canvas_output");
+  assert.equal(closedObs.designStarted.artifactUrl, "https://claude.ai/artifact/92XuBonMCrr6vzh5ndxTtc");
 });

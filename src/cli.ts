@@ -87,11 +87,35 @@ async function runCliCommand(command: string, args: readonly string[]): Promise<
     const configPath = getFlag(args, "--config");
     const taskFile = getFlag(args, "--task");
     const waitBudgetMs = parseWaitMs(args);
+    const hasDesignCanvasFlag = args.includes("--design-canvas");
+    const designCanvasTitle = getFlag(args, "--design-canvas-title");
+    const designCanvasSlug = getFlag(args, "--design-canvas-slug");
+    const cliDesignCanvas =
+      hasDesignCanvasFlag || designCanvasTitle !== undefined || designCanvasSlug !== undefined
+        ? designCanvasTitle !== undefined || designCanvasSlug !== undefined
+          ? {
+              enabled: true,
+              ...(designCanvasTitle !== undefined ? { title: designCanvasTitle } : {}),
+              ...(designCanvasSlug !== undefined ? { typeSlug: designCanvasSlug } : {}),
+            }
+          : true
+        : undefined;
     let payload: unknown;
 
     if (taskFile) {
       const raw = JSON.parse(readFileSync(taskFile, "utf8")) as Record<string, unknown>;
-      payload = waitBudgetMs !== undefined ? { ...raw, waitBudgetMs } : raw;
+      let merged: Record<string, unknown> = waitBudgetMs !== undefined ? { ...raw, waitBudgetMs } : { ...raw };
+      if (cliDesignCanvas !== undefined) {
+        if (typeof merged.designTask === "object" && merged.designTask !== null) {
+          merged = {
+            ...merged,
+            designTask: { ...(merged.designTask as Record<string, unknown>), designCanvas: cliDesignCanvas },
+          };
+        } else {
+          merged = { ...merged, designCanvas: cliDesignCanvas };
+        }
+      }
+      payload = merged;
     } else {
       const targetId = getFlag(args, "--target");
       const requestId = getFlag(args, "--request-id");
@@ -111,7 +135,7 @@ async function runCliCommand(command: string, args: readonly string[]): Promise<
 
       if (!targetId || !requestId || !brief || (!title && !sessionId && !cliSessionId)) {
         throw new Error(
-          "Usage: clawhandoff claude-design-send --config <config.json> (--task <task.json> | --target <targetId> --request-id <id> (--title <title> | --session-id <local_...>) [--expected-cwd <dir>] (--brief <text> | --brief-file <path>) [--file <path> ...] [--criterion <text> ...] [--output-file <path> ...] [--output-dir <dir> ...]) [--wait-ms <ms>]",
+          "Usage: clawhandoff claude-design-send --config <config.json> (--task <task.json> | --target <targetId> --request-id <id> (--title <title> | --session-id <local_...>) [--expected-cwd <dir>] (--brief <text> | --brief-file <path>) [--file <path> ...] [--criterion <text> ...] [--output-file <path> ...] [--output-dir <dir> ...] [--design-canvas] [--design-canvas-title <title>] [--design-canvas-slug <slug>]) [--wait-ms <ms>]",
         );
       }
 
@@ -132,6 +156,7 @@ async function runCliCommand(command: string, args: readonly string[]): Promise<
           ...(acceptanceCriteria.length > 0 ? { acceptanceCriteria } : {}),
           ...(outputFiles.length > 0 ? { outputFiles } : {}),
           ...(outputDirectories.length > 0 ? { outputDirectories } : {}),
+          ...(cliDesignCanvas !== undefined ? { designCanvas: cliDesignCanvas } : {}),
         },
         ...(waitBudgetMs !== undefined ? { waitBudgetMs } : {}),
       };

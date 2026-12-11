@@ -8,12 +8,14 @@ import {
   normalizeDesignPath,
 } from "./claude-design-paths.js";
 import type {
+  DesignCanvasEvidence,
   DesignFileAccessKind,
   DesignStartDecision,
   DesignStartEvidence,
   FileEvidenceEntry,
   FileEvidenceSummary,
   IgnoredDesignWrite,
+  NormalizedDesignCanvasConfig,
   NormalizedDesignFile,
   NormalizedDesignOutputTarget,
   UnmatchedFileRead,
@@ -158,6 +160,101 @@ function verifiedReadSibling(
       )
     );
   });
+}
+
+function verifiedParallelToolSibling(
+  call: NativeRow,
+  result: NativeRow,
+  tail: NativeRow[],
+  spine: Set<string>,
+  turnId: string | undefined,
+): boolean {
+  if (
+    !turnId ||
+    result.promptId !== turnId ||
+    result.parentUuid !== call.uuid ||
+    result.sourceToolAssistantUUID !== call.uuid ||
+    blocks(call).length !== 1 ||
+    blocks(result).length !== 1 ||
+    !id.safeParse(call.message?.id).success ||
+    !id.safeParse(call.requestId).success ||
+    tail.some((r) => r.parentUuid === result.uuid)
+  ) {
+    return false;
+  }
+  const batch = tail.filter((r) => r.type === "assistant" && r.message?.id === call.message?.id);
+  if (
+    !batch.every(
+      (r, i) =>
+        r.requestId === call.requestId &&
+        r.apiBlockIndex === i &&
+        r.message?.stop_reason === "tool_use",
+    )
+  ) {
+    return false;
+  }
+  if (!spine.has(call.uuid) && !batch.some((r) => r.uuid === call.parentUuid && spine.has(r.uuid))) {
+    return false;
+  }
+  const nextResponse = tail
+    .slice(tail.indexOf(batch[0]!))
+    .find((r) => r.type === "assistant" && r.message?.id !== call.message?.id);
+  if (
+    !nextResponse ||
+    tail.indexOf(result) >= tail.indexOf(nextResponse) ||
+    tail.indexOf(batch.at(-1)!) >= tail.indexOf(nextResponse)
+  ) {
+    return false;
+  }
+  return batch.some((other) => {
+    if (other === call || !spine.has(other.uuid)) return false;
+    const siblingTool = blocks(other).find(
+      (b) => (b.type === "tool_use" || b.type === "server_tool_use") && typeof b.id === "string",
+    );
+    return (
+      Boolean(siblingTool) &&
+      tail.some(
+        (r) =>
+          r.type === "user" &&
+          r.parentUuid === other.uuid &&
+          r.sourceToolAssistantUUID === other.uuid &&
+          r.promptId === turnId &&
+          spine.has(r.uuid) &&
+          blocks(r).some(
+            (b) => b.type === "tool_result" && b.tool_use_id === siblingTool!.id && !b.is_error,
+          ),
+      )
+    );
+  });
+}
+
+function parseArtifactToolResultJson(content: unknown): Record<string, unknown> | undefined {
+  const candidates: string[] = [];
+  if (typeof content === "string") {
+    candidates.push(content);
+  } else if (Array.isArray(content)) {
+    for (const part of content) {
+      if (
+        typeof part === "object" &&
+        part !== null &&
+        (part as Record<string, unknown>).type === "text" &&
+        typeof (part as Record<string, unknown>).text === "string"
+      ) {
+        candidates.push((part as Record<string, unknown>).text as string);
+      }
+    }
+  }
+  for (const raw of candidates) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Non-JSON notice block; try next block.
+    }
+  }
+  return undefined;
 }
 
 export interface VerifiedReadRecord {
@@ -556,6 +653,7 @@ export interface AnalyzeClaudeDesignTurnInput {
   trackedFiles: readonly NormalizedDesignFile[];
   outputFiles?: readonly NormalizedDesignOutputTarget[];
   outputDirectories?: readonly NormalizedDesignOutputTarget[];
+  designCanvas?: NormalizedDesignCanvasConfig;
   completedTurnsBefore: number;
   metadataAfter: {
     completedTurns: number;
@@ -578,6 +676,7 @@ export interface AnalyzeClaudeDesignTurnOutput {
   answer?: string;
   filesOpened: FileEvidenceSummary;
   designStarted: DesignStartEvidence;
+  designCanvas?: DesignCanvasEvidence;
   /** True when the transcript has structural anomalies that prevent verifying the turn. */
   ambiguous?: boolean;
   ambiguousReason?: string;
@@ -951,6 +1050,25 @@ export function analyzeClaudeDesignTurn(
         resultRowUuid: string;
       }
     | undefined;
+  let firstCanvasPublish:
+    | {
+        toolName: string;
+        toolUseId: string;
+        artifactSlug?: string;
+        artifactUrl?: string;
+        callRowUuid: string;
+        resultRowUuid: string;
+      }
+    | undefined;
+
+  const canvasRequested = Boolean(opts.designCanvas?.enabled);
+  let canvasObservedActivity = canvasRequested;
+  const canvasState: DesignCanvasEvidence = {
+    requested: canvasRequested,
+    ...(opts.designCanvas?.typeSlug ? { expectedTypeSlug: opts.designCanvas.typeSlug } : {}),
+    containerCreated: false,
+    filesPublished: false,
+  };
 
   for (const { row, b } of calls) {
     const parsedToolId = id.safeParse(b.id);
@@ -958,19 +1076,28 @@ export function analyzeClaudeDesignTurn(
     const toolUseId = parsedToolId.data;
     seenToolIds.add(toolUseId);
     const toolName = typeof b.name === "string" ? b.name : "";
+    const isArtifactMcpTool = toolName.startsWith("mcp__claude-artifacts__");
     const matchedResults = results.filter((res) => res.b.tool_use_id === toolUseId);
+    if (matchedResults.length === 0) {
+      if (!turnClosed && isArtifactMcpTool) {
+        canvasObservedActivity = true;
+        canvasState.pendingApprovalToolName = toolName;
+        canvasState.pendingApprovalToolUseId = toolUseId;
+      }
+      continue;
+    }
     if (matchedResults.length !== 1) continue;
     const res = matchedResults[0]!;
     if (!descends(res.row.uuid, row.uuid)) continue;
 
-    // Verify tool result belongs to this turn's spine (or verified parallel Read sibling when closed).
+    // Verify tool result belongs to this turn's spine (or verified parallel Read/Artifact sibling when closed).
     const onSpine =
       !spine ||
       !finalTextRow ||
       descends(finalTextRow.uuid, res.row.uuid) ||
-      (b.name === "Read" &&
+      ((b.name === "Read" || isArtifactMcpTool) &&
         res.b.is_error !== true &&
-        verifiedReadSibling(row, res.row, tail, spine, input.turnPromptId));
+        verifiedParallelToolSibling(row, res.row, tail, spine, input.turnPromptId));
     if (!onSpine) continue;
 
     // Check promptId on result row if present.
@@ -1142,6 +1269,75 @@ export function analyzeClaudeDesignTurn(
         }
       }
     }
+
+    // 3. Same-turn verified Claude Design ("Yapılar -> Tasarım") container activation & publication.
+    if (isArtifactMcpTool && !isError) {
+      if (toolName === "mcp__claude-artifacts__create_from_type") {
+        const inputSlug = typeof toolInput.slug === "string" ? toolInput.slug.trim() : undefined;
+        const slugMatchesExpected =
+          !opts.designCanvas?.typeSlug || inputSlug === opts.designCanvas.typeSlug;
+        if (slugMatchesExpected) {
+          canvasObservedActivity = true;
+          const parsedRes = parseArtifactToolResultJson(res.b.content);
+          canvasState.containerCreated = true;
+          if (inputSlug) canvasState.typeSlug = inputSlug;
+          if (typeof parsedRes?.slug === "string") canvasState.artifactSlug = parsedRes.slug;
+          if (typeof parsedRes?.url === "string") canvasState.artifactUrl = parsedRes.url;
+          if (typeof parsedRes?.version === "string") canvasState.version = parsedRes.version;
+          const resTitle =
+            typeof parsedRes?.title === "string"
+              ? parsedRes.title
+              : typeof toolInput.title === "string"
+                ? toolInput.title
+                : undefined;
+          if (resTitle) canvasState.title = resTitle;
+          canvasState.createToolUseId = toolUseId;
+          canvasState.createCallRowUuid = row.uuid;
+          canvasState.createResultRowUuid = res.row.uuid;
+        }
+      } else if (
+        toolName === "mcp__claude-artifacts__publish_files" ||
+        toolName === "mcp__claude-artifacts__edit_version"
+      ) {
+        const publishTargetSlug =
+          typeof toolInput.slug === "string" ? toolInput.slug.trim() : undefined;
+        const matchesCreatedContainer =
+          !canvasRequested ||
+          !canvasState.artifactSlug ||
+          !publishTargetSlug ||
+          publishTargetSlug === canvasState.artifactSlug;
+        const canAcceptPublish =
+          matchesCreatedContainer && (!canvasRequested || canvasState.containerCreated);
+        if (canAcceptPublish) {
+          canvasObservedActivity = true;
+          const parsedRes = parseArtifactToolResultJson(res.b.content);
+          canvasState.filesPublished = true;
+          const resolvedSlug =
+            typeof parsedRes?.slug === "string" ? parsedRes.slug : publishTargetSlug;
+          if (resolvedSlug) canvasState.artifactSlug = resolvedSlug;
+          if (typeof parsedRes?.url === "string") canvasState.artifactUrl = parsedRes.url;
+          if (typeof parsedRes?.version === "string") canvasState.version = parsedRes.version;
+          if (typeof parsedRes?.own_file_count === "number") {
+            canvasState.publishedFilesCount = parsedRes.own_file_count;
+          } else if (Array.isArray(toolInput.files)) {
+            canvasState.publishedFilesCount = toolInput.files.length;
+          }
+          canvasState.publishToolUseId = toolUseId;
+          canvasState.publishCallRowUuid = row.uuid;
+          canvasState.publishResultRowUuid = res.row.uuid;
+          if (!firstCanvasPublish) {
+            firstCanvasPublish = {
+              toolName,
+              toolUseId,
+              artifactSlug: canvasState.artifactSlug,
+              artifactUrl: canvasState.artifactUrl,
+              callRowUuid: row.uuid,
+              resultRowUuid: res.row.uuid,
+            };
+          }
+        }
+      }
+    }
   }
 
   const verifiedCount = fileEntries.filter((f) => f.status === "verified").length;
@@ -1155,7 +1351,7 @@ export function analyzeClaudeDesignTurn(
     unmatchedReads,
   };
 
-  // 3. Evaluate concrete `designStarted` evidence (same turn ONLY).
+  // 4. Evaluate concrete `designStarted` evidence (same turn ONLY).
   let designStarted: DesignStartEvidence;
   if (firstOutputWrite) {
     designStarted = {
@@ -1171,6 +1367,22 @@ export function analyzeClaudeDesignTurn(
       outputPath: firstOutputWrite.outputPath,
       ...(ignoredOutputs.length > 0 ? { ignoredOutputs } : {}),
       reason: `Verified same-turn task-associated ${firstOutputWrite.toolName} output (${firstOutputWrite.toolUseId}) to ${firstOutputWrite.outputPath}.`,
+    };
+  } else if (firstCanvasPublish) {
+    designStarted = {
+      observed: true,
+      basis: "canvas_output",
+      rowUuid: firstCanvasPublish.callRowUuid,
+      resultRowUuid: firstCanvasPublish.resultRowUuid,
+      turnId: canonicalTurnId ?? input.uuid,
+      receiverCliSessionId: opts.cliSessionId,
+      receiverDesktopSessionId: opts.desktopSessionId,
+      toolName: firstCanvasPublish.toolName,
+      toolUseId: firstCanvasPublish.toolUseId,
+      ...(firstCanvasPublish.artifactSlug ? { artifactSlug: firstCanvasPublish.artifactSlug } : {}),
+      ...(firstCanvasPublish.artifactUrl ? { artifactUrl: firstCanvasPublish.artifactUrl } : {}),
+      ...(ignoredOutputs.length > 0 ? { ignoredOutputs } : {}),
+      reason: `Verified same-turn Design Canvas publication via ${firstCanvasPublish.toolName} (${firstCanvasPublish.toolUseId})${firstCanvasPublish.artifactUrl ? ` to ${firstCanvasPublish.artifactUrl}` : ""}.`,
     };
   } else {
     // Inspect same-turn assistant text rows (on spine if closed, else all connected assistant rows).
@@ -1262,5 +1474,6 @@ export function analyzeClaudeDesignTurn(
     ...(answerText !== undefined ? { answer: answerText } : {}),
     filesOpened,
     designStarted,
+    ...(canvasObservedActivity ? { designCanvas: canvasState } : {}),
   };
 }
