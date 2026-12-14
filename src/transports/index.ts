@@ -1,6 +1,7 @@
 import type { BridgeTargetConfig, TargetTransport } from "../types.js";
 import { A2ATransportAdapter } from "./a2a.js";
 import { AcpTransportAdapter } from "./acp.js";
+import { AcpxTransportAdapter } from "./acpx.js";
 import { BrowserTransportAdapter } from "./browser.js";
 import { ClaudeDesktopTransportAdapter } from "./claude-design.js";
 import { CodexTransportAdapter } from "./codex.js";
@@ -11,6 +12,7 @@ export type { DirectiveOverride, TransportAdapter, TransportHostContext } from "
 export {
   A2ATransportAdapter,
   AcpTransportAdapter,
+  AcpxTransportAdapter,
   BrowserTransportAdapter,
   ClaudeDesktopTransportAdapter,
   CodexTransportAdapter,
@@ -24,6 +26,7 @@ export function createDefaultTransportAdapters(): Map<TargetTransport, Transport
     new A2ATransportAdapter(),
     new CodexTransportAdapter(),
     new AcpTransportAdapter(),
+    new AcpxTransportAdapter(),
     new ClaudeDesktopTransportAdapter(),
   ];
   return new Map(adapters.map((adapter) => [adapter.transport, adapter]));

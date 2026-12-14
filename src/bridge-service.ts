@@ -153,7 +153,7 @@ export class BridgeService {
     if (key.startsWith("browser:")) return "browser";
     if (key.startsWith("a2a:")) return "a2a";
     if (key.startsWith("codex:")) return "codex";
-    if (key.startsWith("acpx:")) return "acpx" as TargetTransport;
+    if (key.startsWith("acpx:")) return "acpx";
     if (key.startsWith("acp:")) return "acp";
     return "gateway";
   }

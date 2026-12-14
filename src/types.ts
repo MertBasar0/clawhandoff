@@ -60,7 +60,7 @@ export type DispatchState =
 
 export type ReconciledPrState = "none" | "open_verified" | "uncertain_in_flight";
 
-export type TargetTransport = "gateway" | "browser" | "a2a" | "codex" | "acp" | "desktop";
+export type TargetTransport = "gateway" | "browser" | "a2a" | "codex" | "acp" | "acpx" | "desktop";
 
 export interface GatewayTargetConfig {
   transport?: "gateway";
@@ -145,12 +145,36 @@ export interface AcpTargetConfig {
   rpcTimeoutMs?: number;
 }
 
+export interface AcpxTargetConfig {
+  transport: "acpx";
+  targetId: string;
+  /** ACP agent identifier resolved by acpx (e.g. "claude", "codex", "gemini", "antigravity", "pi", "cursor", "copilot"). */
+  agent: string;
+  /** Optional custom command override registered in acpx's agent registry for this agent. */
+  command?: string;
+  /** Optional custom arguments passed alongside the command override. */
+  args?: string[];
+  /** Optional session name namespace segment for acpx shared sessions. */
+  sessionName?: string;
+  /** Default working directory when no isolated worktree or localRepoPath is active. */
+  cwd?: string;
+  model?: string;
+  modeId?: string;
+  permissionMode?: "approve-all" | "approve-reads" | "deny-all";
+  nonInteractivePermissions?: "deny" | "fail";
+  /** Optional explicit module path to acpx's runtime entrypoint (overrides dynamic import of "acpx/runtime"). */
+  acpxRuntimePath?: string;
+  rpcTimeoutMs?: number;
+  ttlMs?: number;
+}
+
 export type BridgeTargetConfig =
   | GatewayTargetConfig
   | BrowserTargetConfig
   | A2ATargetConfig
   | CodexTargetConfig
   | AcpTargetConfig
+  | AcpxTargetConfig
   | ClaudeDesktopTargetConfig;
 
 export interface BridgeConfig {

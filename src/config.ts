@@ -191,6 +191,25 @@ const AcpTargetSchema = z
     message: "Specify either a built-in ACP agent preset (e.g. 'claude', 'gemini', 'cursor') or an explicit command.",
   });
 
+const AcpxTargetSchema = z
+  .object({
+    transport: z.literal("acpx"),
+    targetId: z.string().min(1),
+    agent: z.string().min(1),
+    command: z.string().min(1).optional(),
+    args: z.array(z.string()).optional(),
+    sessionName: z.string().min(1).optional(),
+    cwd: z.string().min(1).optional(),
+    model: z.string().min(1).optional(),
+    modeId: z.string().min(1).optional(),
+    permissionMode: z.enum(["approve-all", "approve-reads", "deny-all"]).optional(),
+    nonInteractivePermissions: z.enum(["deny", "fail"]).optional(),
+    acpxRuntimePath: z.string().min(1).optional(),
+    rpcTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
+    ttlMs: z.number().int().min(1_000).max(2_147_483_647).optional(),
+  })
+  .strict();
+
 const ClaudeDesktopTargetSchema = z
   .object({
     transport: z.literal("desktop"),
@@ -215,6 +234,7 @@ const BridgeTargetSchema: z.ZodType<BridgeTargetConfig, z.ZodTypeDef, unknown> =
   A2ATargetSchema,
   CodexTargetSchema,
   AcpTargetSchema,
+  AcpxTargetSchema,
   GatewayTargetSchema,
 ]);
 

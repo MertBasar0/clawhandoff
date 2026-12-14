@@ -1,5 +1,7 @@
 export { A2AClient } from "./a2a-client.js";
 export { AcpSessionClient, resolveAcpLaunchCommand } from "./acp-client.js";
+export { AcpxSessionClient, extractTextFromAcpxWatchMessage } from "./acpx-client.js";
+export { loadAcpxRuntimeModule } from "./acpx-loader.js";
 export { BridgeService } from "./bridge-service.js";
 export { CodexAppServerClient } from "./codex-client.js";
 export { loadBridgeConfig, normalizeA2ABaseUrl } from "./config.js";

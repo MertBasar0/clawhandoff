@@ -19,10 +19,13 @@ export function canonical(value: unknown): unknown {
 /** Pin executable/arguments, workspace, transport, permission policy and endpoint, not secret values. */
 export function targetFingerprint(target: BridgeTargetConfig): string {
   const normalized = { ...target, transport: target.transport ?? "gateway" } as Record<string, unknown>;
-  if (target.transport === "codex" || target.transport === "acp") {
+  if (target.transport === "codex" || target.transport === "acp" || target.transport === "acpx") {
     normalized.cwd = resolve(target.cwd ?? process.cwd());
   } else if (typeof normalized.cwd === "string") {
     normalized.cwd = resolve(normalized.cwd);
+  }
+  if (target.transport === "acpx" && target.acpxRuntimePath) {
+    normalized.acpxRuntimePath = resolve(target.acpxRuntimePath);
   }
   if (target.transport === "a2a") {
     normalized.url = normalizeA2ABaseUrl(target.url);
