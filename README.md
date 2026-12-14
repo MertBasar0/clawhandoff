@@ -1,8 +1,18 @@
 # clawhandoff
 
-`clawhandoff` connects a local assistant (Claude Code, Codex, Gemini CLI, Cursor, Copilot, OpenClaw, or any MCP client) to any target coding agent over **OpenClaw Browser**, **OpenClaw Gateway**, **Agent2Agent (`a2a`)**, **Codex (`codex app-server --stdio`)**, or **Agent Client Protocol (`acp`)**. Suppose a remote Linux agent asks for a Windows test it cannot run, or your local Claude Code hands an isolated implementation slice to Codex or an A2A service: your primary assistant runs the local check, sends commit-bound evidence back into the same session, and verifies the reply. The bridge records each turn in SQLite and independently verifies Git commits, locked paths, and pull requests before publication.
+`clawhandoff` connects a local assistant (Claude Code, Codex, Gemini CLI, Cursor, Copilot, OpenClaw, or any MCP client) to specialist coding and design agents over **OpenClaw Browser**, **OpenClaw Gateway**, **Agent2Agent (`a2a`)**, **Codex (`codex app-server --stdio`)**, **Agent Client Protocol (`acp`)**, or **Claude Desktop Code & Design Canvas (`desktop`)**. Suppose a remote Linux agent asks for a Windows test it cannot run, your local Claude Code hands an isolated implementation slice to Codex or an A2A service, or you delegate a layout brief into an open Claude Desktop Design tab: your primary assistant runs the local check, sends commit-bound evidence back into the same session, and verifies the reply. The bridge records each turn in SQLite and independently verifies Git commits, locked paths, design artifacts, and pull requests before publication.
 
-[Guided browser quickstart](docs/quickstart.md) · [Architecture and protocol (RFC v0.2)](docs/RFC-v0.2.md) · [Local orchestrator skill](skills/autonomous-handoff/SKILL.md)
+[Guided browser quickstart](docs/quickstart.md) · [Claude Desktop Design handoff](docs/claude-design-handoff.md) · [Architecture and protocol (RFC v0.2)](docs/RFC-v0.2.md) · [Local orchestrator skill](skills/autonomous-handoff/SKILL.md)
+
+## Where `clawhandoff` fits alongside `acpx` and `A2A`
+
+`clawhandoff` is a **verified handoff and reconciliation layer** exposed over MCP — not a competitor to local ACP session runners like [`acpx`](https://github.com/openclaw/acpx):
+
+| Layer | Responsibility | Where it lives |
+| --- | --- | --- |
+| **Verified multi-surface handoff (North & Verification)** | MCP server, write-ahead SQLite idempotency (`requestId`), `reported` vs `observed` Git/artifact verification, two-step publish gates, plus non-ACP targets (A2A, Chrome/Robo web chat, Claude Desktop Design Canvas, Gateway WS, native Codex app-server) | **`clawhandoff`** |
+| **Peer-to-peer remote delegation** | Agent Card discovery, long-running remote tasks across hosts/languages | **`A2A`** (consumed by `clawhandoff` `"a2a"` transport) |
+| **Local ACP harness runtime (South)** | Spawning & managing local ACP coding-agent subprocesses | **`acpx`** / built-in `"acp"` transport (zero extra deps) |
 
 ## Install from ClawHub (OpenClaw)
 
@@ -43,7 +53,8 @@ The build creates `dist/cli.js`. Keep the printed absolute Node path for your MC
 | Gateway (`"gateway"`) | Creates a dedicated OpenClaw agent session over RPC. Supports named worktrees and cancellation by run ID. | An OpenClaw CLI with access to the Gateway. Cloudflare Access targets also need `cloudflared`. |
 | Agent2Agent (`"a2a"`) | Connects to any A2A v1.0 or v0.3 HTTP/JSON-RPC agent via Agent Card discovery (`/.well-known/agent-card.json` or `/.well-known/agent.json`), `contextId` multi-turn continuity, `TASK_STATE_INPUT_REQUIRED` objection routing, and `CancelTask`. | Target HTTP(S) base URL and optional `authTokenEnvVar` (Bearer token or custom `authHeaderName`). |
 | Codex (`"codex"`) | Drives a local or WSL `codex app-server --stdio` session with persistent thread resume (`thread/start`, `thread/resume`, `thread/read`), `clientUserMessageId` crash recovery, optional isolated Git `worktreeName`, and `turn/interrupt`. | `codex` CLI installed and authenticated (`codex login` or `OPENAI_API_KEY`). |
-| ACP (`"acp"`) | Drives any Agent Client Protocol stdio agent (`claude`, `gemini`, `cursor`, `copilot`, `opencode`, `pi`, `droid`, `kimi`, `openclaw`, or custom `command`) with `session/new`, `session/load`, permission policy gating, optional isolated Git `worktreeName`, and `session/cancel`. | Target ACP agent CLI or `npx` adapter on `PATH`. |
+| ACP (`"acp"`) | Drives any Agent Client Protocol stdio agent (`antigravity`, `claude`, `gemini`, `cursor`, `copilot`, `goose`, `deepseek-harness`, `devin`, `opencode`, `pi`, `droid`, `kimi`, `openclaw`, or custom `command`) with `session/new`, `session/load`, permission policy gating (cancelling Antigravity `interaction_` user questions even under `approve-all`), optional isolated Git `worktreeName`, and `session/cancel`. | Target ACP agent CLI or `npx` adapter on `PATH`. |
+| Desktop (`"desktop"`) | Delegates briefs and local file references into an allowlisted existing **Claude Desktop Code** session (and optional **Claude Design Canvas** container) via `bridge_sessions_list`, `bridge_session_read`, and `bridge_handoff_start_existing` with transcript-verified read/output evidence and zero UI/keyboard/mouse automation. See [docs/claude-design-handoff.md](docs/claude-design-handoff.md). | Allowlisted Claude Desktop Code session IDs, local session/transcript directories, and Claude executable path. |
 
 ### Use an existing Robo chat in Chrome
 

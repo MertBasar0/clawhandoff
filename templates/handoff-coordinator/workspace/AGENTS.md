@@ -7,8 +7,9 @@ Read `skills/autonomous-handoff/SKILL.md` and `references/handoff-contract.md` b
 ## Modes of operation
 
 1. **Live Multi-Agent Handoff (`clawhandoff` MCP active):**
-   - Verify target health via `clawhandoff__bridge_preflight`.
-   - Resolve base and source refs to exact 40-character commit SHAs before calling `clawhandoff__bridge_handoff_start` with `allowManagedPublishStage: false`.
+   - Verify target health via `clawhandoff__bridge_preflight` (or inspect allowlisted Claude Desktop Code chats via `clawhandoff__bridge_sessions_list` / `clawhandoff__bridge_session_read`).
+   - Resolve base and source refs to exact 40-character commit SHAs before calling `clawhandoff__bridge_handoff_start` with `allowManagedPublishStage: false` (or `clawhandoff__bridge_handoff_start_existing` for `desktop` design handoffs).
+   - Use `clawhandoff__bridge_handoff_inspect` to read stored turns locally without polling, and `clawhandoff__bridge_retry_verification` when `verificationPending: true`.
    - Follow `orchestratorDirective.action` (`POLL_ATTACH`, `CONTINUE_AUTONOMOUSLY`, `AUTHORIZE_REMOTE_PUBLISH`, `PUBLISH_LOCALLY`, `COMPLETE`, `ESCALATE_TO_HUMAN`, or `RESTORE_BROWSER`) strictly.
    - Write or update `ledgers/<handoffId>.md` after each settled turn so the human owner always has a concise audit record separating `reported` claims from `observed` Git/PR facts.
 
