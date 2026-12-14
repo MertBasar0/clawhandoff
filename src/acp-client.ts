@@ -3,22 +3,31 @@ import { createInterface, type Interface as ReadlineInterface } from "node:readl
 import { setTimeout as delay } from "node:timers/promises";
 import { spawnStdioProcess, terminateProcessTree } from "./process-spawn.js";
 import { BridgeError, type AcpTargetConfig } from "./types.js";
+import { BRIDGE_VERSION } from "./version.js";
 
 const ACP_AGENT_ARGV_REGISTRY: Record<string, readonly string[]> = {
-  pi: ["npx", "-y", "pi-acp@^0.0.31"],
+  pi: ["npx", "-y", "pi-acp@^0.0.33"],
   openclaw: ["openclaw", "acp"],
   codex: ["npx", "-y", "@agentclientprotocol/codex-acp@^1.1.5"],
-  claude: ["npx", "-y", "@agentclientprotocol/claude-agent-acp@^0.60.0"],
+  claude: ["npx", "-y", "@agentclientprotocol/claude-agent-acp@^0.95.0"],
   gemini: ["gemini", "--acp"],
   cursor: ["cursor-agent", "acp"],
   copilot: ["copilot", "--acp", "--stdio"],
+  antigravity:
+    process.platform === "win32"
+      ? ["agy_acp_server.exe"]
+      : ["agy_acp_server.par", ...(process.platform === "linux" ? ["--uid="] : [])],
+  "deepseek-harness": ["dsh", "--profile", "acp"],
+  devin: ["devin", "acp"],
   droid: ["droid", "exec", "--output-format", "acp"],
   "fast-agent": ["uvx", "fast-agent-mcp", "acp"],
+  goose: ["goose", "acp"],
   iflow: ["iflow", "--experimental-acp"],
   kilocode: ["npx", "-y", "@kilocode/cli", "acp"],
   kimi: ["kimi", "acp"],
   kiro: ["kiro-cli-chat", "acp"],
   mux: ["npx", "-y", "mux@^0.28.0", "acp"],
+  octomind: ["octomind", "acp"],
   opencode: ["npx", "-y", "opencode-ai", "acp"],
   qoder: ["qodercli", "--acp"],
   qwen: ["qwen", "--acp"],
@@ -221,7 +230,7 @@ export class AcpSessionClient {
           protocolVersion: 1,
           clientInfo: {
             name: "clawhandoff",
-            version: "0.2.1",
+            version: BRIDGE_VERSION,
           },
           clientCapabilities: {
             fs: {
@@ -376,6 +385,16 @@ export class AcpSessionClient {
         const mode = this.target.permissionMode ?? "approve-all";
         const options = Array.isArray(params?.options) ? params.options.map(asRecord) : [];
         const toolCall = asRecord(params?.toolCall);
+        const toolCallId = readString(toolCall, "toolCallId");
+        // Antigravity encodes fixed-choice user questions via session/request_permission with an
+        // `interaction_` toolCallId prefix; never auto-pick an answer even under approve-all.
+        if (toolCallId?.startsWith("interaction_")) {
+          this.writeJsonLine({
+            id,
+            result: { outcome: { outcome: "cancelled" } },
+          });
+          return;
+        }
         const allow =
           mode === "approve-all" ||
           (mode === "approve-reads" &&

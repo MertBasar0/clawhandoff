@@ -3,6 +3,7 @@ import { createInterface, type Interface as ReadlineInterface } from "node:readl
 import { setTimeout as delay } from "node:timers/promises";
 import { spawnStdioProcess, terminateProcessTree } from "./process-spawn.js";
 import { BridgeError, type CodexTargetConfig } from "./types.js";
+import { BRIDGE_VERSION } from "./version.js";
 
 export type CodexTurnObservation =
   | { state: "running" }
@@ -173,7 +174,7 @@ export class CodexAppServerClient {
       clientInfo: {
         name: "clawhandoff",
         title: "ClawHandoff Bridge",
-        version: "0.2.1",
+        version: BRIDGE_VERSION,
       },
       capabilities: {
         optOutNotificationMethods: [

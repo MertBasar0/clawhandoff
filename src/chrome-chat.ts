@@ -1,5 +1,6 @@
 import type { Readable } from "node:stream";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { BRIDGE_VERSION } from "./version.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { BrowserDraftKind, BrowserPageHealth, ReloadOutcome } from "./browser-health.js";
@@ -240,7 +241,7 @@ function ended(stream: Readable | null): Promise<void> {
 }
 
 export class ChromeChat {
-  private readonly client = new Client({ name: "clawhandoff-browser", version: "0.2.1" });
+  private readonly client = new Client({ name: "clawhandoff-browser", version: BRIDGE_VERSION });
   private readonly route: ReturnType<typeof parseBrowserSessionRoute>;
   private connected?: Promise<void>;
   /** Advances whenever Chrome DevTools MCP may have renumbered its tabs. */

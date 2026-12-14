@@ -48,3 +48,4 @@ export {
   writeFirstSenderStop,
 } from "./claude-sender-stop.js";
 export * from "./types.js";
+export { BRIDGE_VERSION } from "./version.js";

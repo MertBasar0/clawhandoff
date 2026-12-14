@@ -212,7 +212,7 @@ rl.on("line", async (line) => {
               kind: perm.kind,
               title: perm.title ?? `${perm.kind}: src/index.ts`,
             },
-            options: [
+            options: perm.options ?? [
               { optionId: "allow_always", name: "Allow Always", kind: "allow_always" },
               { optionId: "allow_once", name: "Allow Once", kind: "allow_once" },
               { optionId: "reject_once", name: "Reject Once", kind: "reject_once" },

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { BridgeService, loadBridgeConfig } from "../src/index.js";
+import { BridgeService, loadBridgeConfig, resolveAcpLaunchCommand } from "../src/index.js";
 import { BridgeError, type HandoffEnvelopeV2 } from "../src/types.js";
 import { GitVerifier } from "../src/git-verifier.js";
 import { BridgeStore } from "../src/store.js";
@@ -372,4 +372,68 @@ test("reconcile ignores a publication record older than the uncertain turn, and 
     await second.close();
     ctx.restoreEnv();
   }
+});
+
+test("ACP: interaction_ user questions are cancelled even under approve-all while tool permissions still pass", async () => {
+  const ctx = setup([
+    {
+      delayMs: 20,
+      permissionRequests: [
+        {
+          toolCallId: "interaction_choice_1",
+          kind: "other",
+          title: "Choose deployment environment",
+          options: [
+            { optionId: "staging", name: "Staging", kind: "allow_once" },
+            { optionId: "prod", name: "Production", kind: "allow_once" },
+          ],
+        },
+        {
+          toolCallId: "tc_edit_1",
+          kind: "edit",
+          title: "edit: src/app.ts",
+        },
+      ],
+      replyText: needsEvidence,
+    },
+  ]);
+  const acpStateFile = join(ctx.dataDir, "acp-state.json");
+  const service = new BridgeService(ctx.config);
+  try {
+    const res = await service.startHandoff({ targetId: "codex", waitBudgetMs: 5_000, envelope: ctx.envelope });
+    assert.equal(res.lifecycleStatus, "settled");
+    const state = JSON.parse(readFileSync(acpStateFile, "utf8")) as {
+      permissionOutcomes?: Array<{ kind?: string; outcome?: { outcome?: string; optionId?: string } }>;
+    };
+    assert.equal(state.permissionOutcomes?.length, 2);
+    // Antigravity interaction_ question MUST be cancelled instead of auto-selecting an answer under approve-all.
+    assert.deepEqual(state.permissionOutcomes?.[0]?.outcome, { outcome: "cancelled" });
+    // Ordinary tool permission MUST still be approved under approve-all.
+    assert.equal(state.permissionOutcomes?.[1]?.outcome?.outcome, "selected");
+  } finally {
+    await service.close();
+    ctx.restoreEnv();
+  }
+});
+
+test("ACP: resolveAcpLaunchCommand includes antigravity, goose, deepseek-harness, devin, and octomind presets", () => {
+  const agy = resolveAcpLaunchCommand({ transport: "acp", targetId: "agy", agent: "antigravity" });
+  assert.equal(agy.agentLabel, "antigravity");
+  assert.equal(agy.command, process.platform === "win32" ? "agy_acp_server.exe" : "agy_acp_server.par");
+  assert.deepEqual(
+    resolveAcpLaunchCommand({ transport: "acp", targetId: "goose", agent: "goose" }),
+    { agentLabel: "goose", command: "goose", args: ["acp"] },
+  );
+  assert.deepEqual(
+    resolveAcpLaunchCommand({ transport: "acp", targetId: "dsh", agent: "deepseek-harness" }),
+    { agentLabel: "deepseek-harness", command: "dsh", args: ["--profile", "acp"] },
+  );
+  assert.deepEqual(
+    resolveAcpLaunchCommand({ transport: "acp", targetId: "devin", agent: "devin" }),
+    { agentLabel: "devin", command: "devin", args: ["acp"] },
+  );
+  assert.deepEqual(
+    resolveAcpLaunchCommand({ transport: "acp", targetId: "octo", agent: "octomind" }),
+    { agentLabel: "octomind", command: "octomind", args: ["acp"] },
+  );
 });

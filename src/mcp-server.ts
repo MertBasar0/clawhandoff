@@ -16,6 +16,7 @@ import {
   VerifyGitInputSchema,
 } from "./schema.js";
 import { BridgeError } from "./types.js";
+import { BRIDGE_VERSION } from "./version.js";
 
 function formatToolSuccess(payload: unknown) {
   return {
@@ -69,7 +70,7 @@ function formatToolError(err: unknown) {
 export function createBridgeMcpServer(service: BridgeService): McpServer {
   const server = new McpServer({
     name: "clawhandoff",
-    version: "0.2.1",
+    version: BRIDGE_VERSION,
   });
 
   server.registerPrompt(
