@@ -1,7 +1,18 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
-import type { BridgeTargetConfig } from "./types.js";
+import type { BridgeTargetConfig, TargetTransport } from "./types.js";
 import { normalizeA2ABaseUrl, parseBrowserSessionRoute } from "./config.js";
+
+export function inferTransportFromSessionKey(remoteSessionKey?: string): TargetTransport {
+  const key = remoteSessionKey ?? "";
+  if (key.startsWith("desktop:")) return "desktop";
+  if (key.startsWith("browser:")) return "browser";
+  if (key.startsWith("a2a:")) return "a2a";
+  if (key.startsWith("codex:")) return "codex";
+  if (key.startsWith("acpx:")) return "acpx";
+  if (key.startsWith("acp:")) return "acp";
+  return "gateway";
+}
 
 export function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);

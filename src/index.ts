@@ -49,5 +49,7 @@ export {
   senderStopSchema,
   writeFirstSenderStop,
 } from "./claude-sender-stop.js";
+export * from "./transports/index.js";
+export * from "./verifiers/index.js";
 export * from "./types.js";
 export { BRIDGE_VERSION } from "./version.js";

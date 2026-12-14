@@ -174,6 +174,12 @@ export const ListSessionsInputSchema = z.object({
   title: safeText(1, 200).optional(),
 });
 
+export const ListHandoffsInputSchema = z.object({
+  targetId: safeText(1, 64).optional(),
+  lifecycleStatus: z.enum(["running", "settled", "uncertain", "aborted", "failed"]).optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+});
+
 export const ReadSessionInputSchema = z
   .object({
     targetId: safeText(1, 64),

@@ -2,13 +2,16 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { evaluateOrchestratorDirective } from "./directive.js";
+import { inferTransportFromSessionKey } from "./target-identity.js";
 import { BridgeError } from "./types.js";
 import type { ExistingSessionBinding } from "./claude-design-types.js";
 import type {
   DispatchState,
   HandoffEnvelopeV2,
+  HandoffSummary,
   LifecycleStatus,
   ObservedResult,
+  OrchestratorAction,
   OrchestratorDirective,
   ReconciledPrState,
   ReportedResult,
@@ -188,6 +191,108 @@ export class BridgeStore {
       .prepare("SELECT * FROM handoff_sessions WHERE handoff_id = ?")
       .get(handoffId) as RawRow | undefined;
     return row ? this.mapSession(row) : undefined;
+  }
+
+  listSessions(params?: {
+    targetId?: string;
+    lifecycleStatus?: LifecycleStatus;
+    limit?: number;
+  }): HandoffSummary[] {
+    const clauses: string[] = [];
+    const args: Array<string | number> = [];
+    if (params?.targetId) {
+      clauses.push("s.target_id = ?");
+      args.push(params.targetId);
+    }
+    if (params?.lifecycleStatus) {
+      clauses.push("s.lifecycle_status = ?");
+      args.push(params.lifecycleStatus);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.max(1, Math.min(200, Math.floor(params?.limit ?? 50)));
+    args.push(limit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+           s.handoff_id,
+           s.request_id,
+           s.workspace_id,
+           s.target_id,
+           s.title,
+           s.mode,
+           s.publisher_owner,
+           s.repo_id,
+           s.remote_session_key,
+           s.remote_session_url,
+           s.lifecycle_status,
+           s.created_at,
+           s.updated_at,
+           t.turn_id,
+           t.turn_number,
+           t.dispatch_state,
+           t.raw_reply_text,
+           t.reported_json,
+           t.directive_json,
+           p.pr_state,
+           p.pr_url
+         FROM handoff_sessions s
+         LEFT JOIN handoff_turns t
+           ON t.handoff_id = s.handoff_id
+          AND t.turn_number = (
+            SELECT MAX(t2.turn_number)
+            FROM handoff_turns t2
+            WHERE t2.handoff_id = s.handoff_id
+          )
+         LEFT JOIN publication_ledger p
+           ON p.handoff_id = s.handoff_id
+         ${whereSql}
+         ORDER BY s.updated_at DESC, s.rowid DESC
+         LIMIT ?`,
+      )
+      .all(...args) as RawRow[];
+
+    return rows.map((row) => {
+      const remoteSessionKey =
+        typeof row.remote_session_key === "string" ? row.remote_session_key : undefined;
+      const dispatchState =
+        typeof row.dispatch_state === "string" ? (row.dispatch_state as DispatchState) : undefined;
+      const verificationPending =
+        (dispatchState === "dispatched" || dispatchState === "uncertain") &&
+        typeof row.raw_reply_text === "string" &&
+        row.raw_reply_text.length > 0 &&
+        typeof row.reported_json === "string" &&
+        row.reported_json.length > 0;
+      const directive =
+        typeof row.directive_json === "string"
+          ? (JSON.parse(row.directive_json) as { action?: OrchestratorAction })
+          : undefined;
+      return {
+        handoffId: String(row.handoff_id),
+        requestId: String(row.request_id),
+        workspaceId: String(row.workspace_id),
+        targetId: String(row.target_id),
+        transport: inferTransportFromSessionKey(remoteSessionKey),
+        title: String(row.title),
+        mode: row.mode as SessionRecord["mode"],
+        publisherOwner: row.publisher_owner as SessionRecord["publisherOwner"],
+        repoId: String(row.repo_id),
+        ...(remoteSessionKey ? { remoteSessionKey } : {}),
+        ...(typeof row.remote_session_url === "string"
+          ? { remoteSessionUrl: row.remote_session_url }
+          : {}),
+        lifecycleStatus: row.lifecycle_status as LifecycleStatus,
+        turnNumber: typeof row.turn_number === "number" ? row.turn_number : 0,
+        ...(typeof row.turn_id === "string" ? { turnId: row.turn_id } : {}),
+        ...(dispatchState ? { dispatchState } : {}),
+        verificationPending,
+        ...(directive?.action ? { directiveAction: directive.action } : {}),
+        reconciledPrState: (row.pr_state as ReconciledPrState) ?? "none",
+        ...(typeof row.pr_url === "string" ? { reconciledPrUrl: row.pr_url } : {}),
+        createdAt: String(row.created_at),
+        updatedAt: String(row.updated_at),
+      };
+    });
   }
 
   // An existing browser or desktop chat has one shared conversation serialized across handoffs.

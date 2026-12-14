@@ -361,6 +361,30 @@ export interface TurnRecord {
   updatedAt: string;
 }
 
+export interface HandoffSummary {
+  handoffId: string;
+  requestId: string;
+  workspaceId: string;
+  targetId: string;
+  transport: TargetTransport;
+  title: string;
+  mode: HandoffMode;
+  publisherOwner: PublisherOwner;
+  repoId: string;
+  remoteSessionKey?: string;
+  remoteSessionUrl?: string;
+  lifecycleStatus: LifecycleStatus;
+  turnNumber: number;
+  turnId?: string;
+  dispatchState?: DispatchState;
+  verificationPending: boolean;
+  directiveAction?: OrchestratorAction;
+  reconciledPrState: ReconciledPrState;
+  reconciledPrUrl?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface RivalPrWarning {
   number: number;
   url: string;

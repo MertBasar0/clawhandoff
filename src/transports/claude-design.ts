@@ -4,13 +4,13 @@ import { discoverMetadataFiles, locateTranscriptFile } from "../claude-design-pa
 import {
   buildLocalPreSendRefusalObservation,
   listClaudeDesktopSessions,
-  observeClaudeDesignTask,
   sendClaudeDesignTask,
   type ClaudeDesignObservationResult,
   type ClaudeDesignSendRequest,
 } from "../claude-design-session.js";
 import type { ClaudeDesktopTargetConfig } from "../claude-design-types.js";
 import { targetFingerprint } from "../target-identity.js";
+import { ClaudeDesignArtifactVerifier } from "../verifiers/index.js";
 import {
   BridgeError,
   type HandoffResultEnvelopeV2,
@@ -25,6 +25,7 @@ import type { TransportAdapter, TransportHostContext } from "./types.js";
 export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDesktopTargetConfig> {
   readonly transport = "desktop" as const;
   readonly supportsLocalWorktree = false;
+  private readonly verifier = new ClaudeDesignArtifactVerifier();
 
   buildRemoteSessionKey(): string {
     throw new BridgeError("INVALID_INPUT", "Desktop targets require an explicit existing session binding.");
@@ -209,7 +210,9 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
             ctx.requireLatestTurn(handoffId),
           );
         }
-        obs = await observeClaudeDesignTask(target, req, {
+        obs = await this.verifier.verify({
+          target,
+          request: req,
           observerWaitExpired: false,
           configPath: ctx.config.configFilePath,
         });
@@ -218,7 +221,9 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
 
     const deadline = Date.now() + waitBudgetMs;
     for (;;) {
-      obs ??= await observeClaudeDesignTask(target, req, {
+      obs ??= await this.verifier.verify({
+        target,
+        request: req,
         observerWaitExpired: false,
         configPath: ctx.config.configFilePath,
       });
@@ -311,7 +316,9 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
       }
 
       if (Date.now() >= deadline) {
-        const finalObs = await observeClaudeDesignTask(target, req, {
+        const finalObs = await this.verifier.verify({
+          target,
+          request: req,
           observerWaitExpired: true,
           configPath: ctx.config.configFilePath,
         });

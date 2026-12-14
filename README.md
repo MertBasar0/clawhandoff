@@ -1,6 +1,6 @@
 # clawhandoff
 
-`clawhandoff` connects a local assistant (Claude Code, Codex, Gemini CLI, Cursor, Copilot, OpenClaw, or any MCP client) to specialist coding and design agents over **OpenClaw Browser**, **OpenClaw Gateway**, **Agent2Agent (`a2a`)**, **Codex (`codex app-server --stdio`)**, **Agent Client Protocol (`acp`)**, or **Claude Desktop Code & Design Canvas (`desktop`)**. Suppose a remote Linux agent asks for a Windows test it cannot run, your local Claude Code hands an isolated implementation slice to Codex or an A2A service, or you delegate a layout brief into an open Claude Desktop Design tab: your primary assistant runs the local check, sends commit-bound evidence back into the same session, and verifies the reply. The bridge records each turn in SQLite and independently verifies Git commits, locked paths, design artifacts, and pull requests before publication.
+`clawhandoff` connects a local assistant (Claude Code, Codex, Gemini CLI, Cursor, Copilot, OpenClaw, or any MCP client) to specialist coding and design agents over **OpenClaw Browser**, **OpenClaw Gateway**, **Agent2Agent (`a2a`)**, **Codex (`codex app-server --stdio`)**, **Agent Client Protocol (`acp`)**, optional **`acpx` shared runtime (`acpx`)**, or **Claude Desktop Code & Design Canvas (`desktop`)**. Suppose a remote Linux agent asks for a Windows test it cannot run, your local Claude Code hands an isolated implementation slice to Codex or an A2A service, or you delegate a layout brief into an open Claude Desktop Design tab: your primary assistant runs the local check, sends commit-bound evidence back into the same session, and verifies the reply. The bridge records each turn in SQLite and independently verifies Git commits, locked paths, design artifacts, and pull requests before publication.
 
 [Guided browser quickstart](docs/quickstart.md) · [Claude Desktop Design handoff](docs/claude-design-handoff.md) · [Architecture and protocol (RFC v0.2)](docs/RFC-v0.2.md) · [Local orchestrator skill](skills/autonomous-handoff/SKILL.md)
 
@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | **Verified multi-surface handoff (North & Verification)** | MCP server, write-ahead SQLite idempotency (`requestId`), `reported` vs `observed` Git/artifact verification, two-step publish gates, plus non-ACP targets (A2A, Chrome/Robo web chat, Claude Desktop Design Canvas, Gateway WS, native Codex app-server) | **`clawhandoff`** |
 | **Peer-to-peer remote delegation** | Agent Card discovery, long-running remote tasks across hosts/languages | **`A2A`** (consumed by `clawhandoff` `"a2a"` transport) |
-| **Local ACP harness runtime (South)** | Spawning & managing local ACP coding-agent subprocesses | **`acpx`** / built-in `"acp"` transport (zero extra deps) |
+| **Local ACP harness runtime (South)** | Spawning & managing local ACP coding-agent subprocesses, persistent queue owners, and shared journals | **`acpx`** (optional dynamic `"acpx"` transport) or built-in zero-dep `"acp"` transport |
 
 ## Install from ClawHub (OpenClaw)
 
@@ -54,6 +54,7 @@ The build creates `dist/cli.js`. Keep the printed absolute Node path for your MC
 | Agent2Agent (`"a2a"`) | Connects to any A2A v1.0 or v0.3 HTTP/JSON-RPC agent via Agent Card discovery (`/.well-known/agent-card.json` or `/.well-known/agent.json`), `contextId` multi-turn continuity, `TASK_STATE_INPUT_REQUIRED` objection routing, and `CancelTask`. | Target HTTP(S) base URL and optional `authTokenEnvVar` (Bearer token or custom `authHeaderName`). |
 | Codex (`"codex"`) | Drives a local or WSL `codex app-server --stdio` session with persistent thread resume (`thread/start`, `thread/resume`, `thread/read`), `clientUserMessageId` crash recovery, optional isolated Git `worktreeName`, and `turn/interrupt`. | `codex` CLI installed and authenticated (`codex login` or `OPENAI_API_KEY`). |
 | ACP (`"acp"`) | Drives any Agent Client Protocol stdio agent (`antigravity`, `claude`, `gemini`, `cursor`, `copilot`, `goose`, `deepseek-harness`, `devin`, `opencode`, `pi`, `droid`, `kimi`, `openclaw`, or custom `command`) with `session/new`, `session/load`, permission policy gating (cancelling Antigravity `interaction_` user questions even under `approve-all`), optional isolated Git `worktreeName`, and `session/cancel`. | Target ACP agent CLI or `npx` adapter on `PATH`. |
+| acpx (`"acpx"`) | Dynamically loads optional `acpx/runtime` (`>=0.23.0`) at runtime (zero hard dependency bloat) to delegate into `acpx`'s persistent queue-owner sessions, with isolated Git `worktreeName` support and cross-restart turn recovery via `watchSession` shared journals. | Optional `acpx` installed in runtime/workspace (`npm install acpx`) or `acpxRuntimePath` configured. |
 | Desktop (`"desktop"`) | Delegates briefs and local file references into an allowlisted existing **Claude Desktop Code** session (and optional **Claude Design Canvas** container) via `bridge_sessions_list`, `bridge_session_read`, and `bridge_handoff_start_existing` with transcript-verified read/output evidence and zero UI/keyboard/mouse automation. See [docs/claude-design-handoff.md](docs/claude-design-handoff.md). | Allowlisted Claude Desktop Code session IDs, local session/transcript directories, and Claude executable path. |
 
 ### Use an existing Robo chat in Chrome
@@ -109,9 +110,9 @@ For Gateway access, save this as your config or merge the target into the same `
 
 For one Gateway, you can omit the config file and set `OPENCLAW_HANDOFF_URL`, `OPENCLAW_HANDOFF_AGENT` and, when applicable, `OPENCLAW_HANDOFF_PROJECT` in the MCP server’s environment. `OPENCLAW_HANDOFF_TARGET_ID` defaults to `robo` and `OPENCLAW_HANDOFF_AUTH_MODE` defaults to `edge-cloudflare`. `OPENCLAW_HANDOFF_CLI` and `OPENCLAW_HANDOFF_CLOUDFLARED` override the executable paths. An explicit `--config` or `CLAWHANDOFF_CONFIG_PATH` selects file-based targets instead.
 
-### Connect to A2A, Codex, or ACP agents
+### Connect to A2A, Codex, ACP, or acpx agents
 
-You can mix remote A2A agents, local Codex threads, and ACP coding agents in the same `targets` map:
+You can mix remote A2A agents, local Codex threads, built-in ACP stdio agents, and optional `acpx` shared-runtime targets in the same `targets` map:
 
 ```json
 {
@@ -135,6 +136,13 @@ You can mix remote A2A agents, local Codex threads, and ACP coding agents in the
       "agent": "claude",
       "cwd": "/absolute/path/to/repo",
       "permissionMode": "approve-all"
+    },
+    "codex-acpx": {
+      "targetId": "codex-acpx",
+      "transport": "acpx",
+      "agent": "codex",
+      "cwd": "/absolute/path/to/repo",
+      "permissionMode": "approve-all"
     }
   }
 }
@@ -142,7 +150,8 @@ You can mix remote A2A agents, local Codex threads, and ACP coding agents in the
 
 - **A2A (`"transport": "a2a"`).** Discovers the Agent Card automatically (`/.well-known/agent-card.json` with `/.well-known/agent.json` fallback, or custom `agentCardPath`) and speaks A2A v1.0 (`SendMessage` / `GetTask` / `ListTasks` / `CancelTask`) or v0.3 (`message/send` / `tasks/get` / `tasks/cancel`). Discovered RPC endpoints are restricted to the configured target origin without HTTPS downgrade or automatic HTTP redirects, keeping configured credentials and prompts bound to the approved destination. Set `authHeaderName` when `authTokenEnvVar` holds an API key header rather than a Bearer token.
 - **Codex (`"transport": "codex"`).** Launches `codex app-server --stdio` (override with `command` / `args` if needed, for example `["wsl", "codex", "app-server", "--stdio"]`). Passing `worktreeName` to `bridge_handoff_start` creates a detached Git worktree under `<dataDir>/worktrees/` at the pinned commit so your primary working tree stays untouched.
-- **ACP (`"transport": "acp"`).** Built-in `agent` presets include `claude`, `gemini`, `cursor`, `copilot`, `codex`, `opencode`, `pi`, `droid`, `kimi`, `kiro`, `qwen`, and `openclaw`, or pass an explicit `command` and `args`. Supports `permissionMode` (`"approve-all"`, `"approve-reads"`, or `"deny-all"`) and isolated `worktreeName` creation.
+- **ACP (`"transport": "acp"`).** Built-in `agent` presets include `antigravity`, `claude`, `gemini`, `cursor`, `copilot`, `codex`, `goose`, `deepseek-harness`, `devin`, `octomind`, `opencode`, `pi`, `droid`, `kimi`, `kiro`, `qwen`, and `openclaw`, or pass an explicit `command` and `args`. Supports `permissionMode` (`"approve-all"`, `"approve-reads"`, or `"deny-all"`) and isolated `worktreeName` creation.
+- **acpx (`"transport": "acpx"`).** Dynamically imports `acpx/runtime` (`>=0.23.0`) on demand (either from your runtime/workspace `node_modules` or an explicit `acpxRuntimePath` / `CLAWHANDOFF_ACPX_RUNTIME_PATH`) without adding `acpx` to `clawhandoff`'s package dependencies. Uses `acpx`'s persistent queue-owner sessions so in-flight turns survive `clawhandoff` restarts and recover passively through `watchSession` without re-dispatching prompts. Supports `sessionName`, custom `command`/`args` registry overrides, `permissionMode`, and isolated `worktreeName` creation.
 
 ## Register the bridge with your local assistant
 
@@ -240,7 +249,7 @@ Keep exactly one tab open at the configured chat URL with its input empty. If a 
 
 A browser error names its cause in parentheses, such as `(browser_connect_timeout)` when Chrome did not finish attaching within Chrome DevTools MCP’s 60-second limit, `(browser_connect_failed)` when remote debugging is off, or `(mcp_transport_closed)` when the Chrome DevTools MCP process exited. An uncertain turn records the same text. Raw tool output stays private because it can describe other tabs. If the browser reconnects during a call, the bridge finds the chat tab again and repeats the interrupted step once, starting with its checks. It repeats a fill or click only when Chrome DevTools MCP shows that the first attempt never reached the page. If the chat is then not open in exactly one tab, the bridge stops with `(browser_reconnected)`.
 
-SQLite records the intent before sending. An attach may deliver a prepared, unsent intent. If a send was attempted and its acceptance is unknown, attach looks for the existing receipt. If `lifecycleStatus` is `uncertain`, inspect the original conversation before retrying to avoid sending the task twice.
+SQLite records the intent before sending. Use `bridge_handoffs_list` (with optional `targetId`, `lifecycleStatus`, and `limit` filters) to inspect active, pending-verification, or historical handoffs in the local store without polling targets, and `bridge_handoff_inspect` to read a specific stored turn. An attach may deliver a prepared, unsent intent. If a send was attempted and its acceptance is unknown, attach looks for the existing receipt. If `lifecycleStatus` is `uncertain`, inspect the original conversation before retrying to avoid sending the task twice.
 
 **Updating an existing pull request.** Set `gitContext.updatePullRequest` to the pull request URL and its current head (`expectedHeadSha`), together with `expectedTreeSha`. The open pull request then no longer counts as an earlier publication. While its head is still `expectedHeadSha`, publication can be authorized, even again after an attempt that never landed. A head that moved to a commit with `expectedTreeSha` counts as published, whatever commit the publisher made. Any other head stops the gate as uncertain.
 
