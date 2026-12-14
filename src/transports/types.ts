@@ -1,0 +1,73 @@
+import type { BrowserCondition } from "../browser-health.js";
+import type { GitHubReconciler } from "../github-reconciler.js";
+import type { BridgeStore } from "../store.js";
+import type {
+  BridgeConfig,
+  BridgeTargetConfig,
+  HandoffResultEnvelopeV2,
+  OrchestratorAction,
+  PreflightResult,
+  SessionRecord,
+  TargetTransport,
+  TurnRecord,
+} from "../types.js";
+
+export interface DirectiveOverride {
+  action: OrchestratorAction;
+  reason: string;
+  condition?: BrowserCondition;
+}
+
+export interface TransportHostContext {
+  readonly config: BridgeConfig;
+  readonly store: BridgeStore;
+  readonly githubReconciler: GitHubReconciler;
+  resolveExecutionCwd(session: SessionRecord, fallbackCwd?: string): string | undefined;
+  requireSession(handoffId: string): SessionRecord;
+  requireLatestTurn(handoffId: string, expectedTurnId?: string): TurnRecord;
+  inspectHandoff(params: { handoffId: string; expectedTurnId?: string }): HandoffResultEnvelopeV2;
+  finalizeSettledTurn(params: {
+    session: SessionRecord;
+    turn: TurnRecord;
+    terminalReplyText?: string;
+    runFailedError?: string;
+    a2aInputRequired?: boolean;
+  }): Promise<HandoffResultEnvelopeV2>;
+  buildRunningOrUncertainResult(
+    session: SessionRecord,
+    turn: TurnRecord,
+    override?: DirectiveOverride,
+  ): HandoffResultEnvelopeV2;
+  buildEnvelopeFromRecords(
+    session: SessionRecord,
+    turn: TurnRecord,
+  ): HandoffResultEnvelopeV2;
+}
+
+export interface TransportAdapter<TTarget extends BridgeTargetConfig = BridgeTargetConfig> {
+  readonly transport: TargetTransport;
+  readonly supportsLocalWorktree: boolean;
+  buildRemoteSessionKey(target: TTarget, handoffId: string): string;
+  initialRemoteSessionUrl?(target: TTarget): string | undefined;
+  matchesSession(session: SessionRecord, target: TTarget): boolean;
+  preflight(
+    target: TTarget,
+    params: { targetId: string; repoId?: string; issueQuery?: string },
+    ctx: TransportHostContext,
+  ): Promise<PreflightResult>;
+  attachTurn(
+    session: SessionRecord,
+    turn: TurnRecord,
+    target: TTarget,
+    waitBudgetMs: number,
+    ctx: TransportHostContext,
+  ): Promise<HandoffResultEnvelopeV2>;
+  abortTurn(
+    session: SessionRecord,
+    turn: TurnRecord,
+    target: TTarget,
+    params: { reason?: string },
+    ctx: TransportHostContext,
+  ): Promise<HandoffResultEnvelopeV2>;
+  close(): Promise<void>;
+}

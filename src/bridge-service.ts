@@ -1,12 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { A2AClient, type A2ATurnObservation } from "./a2a-client.js";
-import { AcpSessionClient, resolveAcpLaunchCommand } from "./acp-client.js";
 import { githubCloneUrl, parseCandidateRef, type CandidateRefLocation } from "./candidate-ref.js";
 import {
-  discoverMetadataFiles,
-  locateTranscriptFile,
   normalizeDesignCanvasConfig,
   normalizeDesignFiles,
   normalizeDesignOutputDirectories,
@@ -14,14 +9,9 @@ import {
   sameCanonicalPath,
 } from "./claude-design-paths.js";
 import {
-  buildLocalPreSendRefusalObservation,
   compileClaudeDesignPrompt,
   listClaudeDesktopSessions,
-  observeClaudeDesignTask,
   readClaudeDesktopSession,
-  sendClaudeDesignTask,
-  type ClaudeDesignObservationResult,
-  type ClaudeDesignSendRequest,
 } from "./claude-design-session.js";
 import type {
   ClaudeDesignCanvasInput,
@@ -30,32 +20,7 @@ import type {
   ClaudeSessionSummary,
   ExistingSessionSelector,
 } from "./claude-design-types.js";
-import {
-  BrowserNotReady,
-  BrowserUnattachedBeforeTyping,
-  ChromeChat,
-  isBrowserConnectFailure,
-  type ChromeFailure,
-  type SendOutcome,
-} from "./chrome-chat.js";
-import {
-  browserRecoveryLimits,
-  browserRestoreStep,
-  decideBrowserRecovery,
-  noteHealthy,
-  noteReload,
-  noteUnhealthy,
-  type BrowserCondition,
-  type BrowserPageHealth,
-  type BrowserRecoveryLimits,
-  type BrowserRecoveryState,
-  type BrowserRecoveryStep,
-} from "./browser-health.js";
-import { inspectBrowserTurn, wrapBrowserNudge, wrapBrowserPrompt } from "./browser-turn.js";
-import { CodexAppServerClient } from "./codex-client.js";
-import { normalizeA2ABaseUrl, parseBrowserSessionRoute, sameBrowserSessionUrl } from "./config.js";
 import { evaluateOrchestratorDirective } from "./directive.js";
-import { buildPrettySessionUrl, OpenClawGatewayClient } from "./gateway-client.js";
 import { GitVerifier } from "./git-verifier.js";
 import { GitHubReconciler, type PullRequestHead } from "./github-reconciler.js";
 import {
@@ -68,16 +33,16 @@ import { StartExistingHandoffInputSchema, validateAndNormalizeEnvelope } from ".
 import { BridgeStore } from "./store.js";
 import { contractFingerprint, targetFingerprint } from "./target-identity.js";
 import {
+  createDefaultTransportAdapters,
+  type DirectiveOverride,
+  type TransportAdapter,
+  type TransportHostContext,
+} from "./transports/index.js";
+import {
   BridgeError,
-  type A2ATargetConfig,
-  type AcpTargetConfig,
   type BridgeConfig,
   type BridgeTargetConfig,
-  type BrowserTargetConfig,
-  type CodexTargetConfig,
-  type GatewayTargetConfig,
   type HandoffResultEnvelopeV2,
-  type OrchestratorAction,
   type ObservedResult,
   type PreflightResult,
   type ReportedResult,
@@ -85,22 +50,6 @@ import {
   type TargetTransport,
   type TurnRecord,
 } from "./types.js";
-
-/** Why a browser turn returns without a reply, as far as the bridge knows. */
-interface BrowserWaiting {
-  condition: BrowserCondition;
-  health: BrowserPageHealth;
-  reloads: number;
-}
-
-interface BrowserPublicationCheck {
-  at: number;
-  note: string;
-  /** GitHub shows the pull request at a head with the verified tree. */
-  landed?: { url: string; headSha: string };
-  /** The head moved to a commit without the verified tree. */
-  foreign?: string;
-}
 
 interface IncomingDesignRequestSpec {
   targetId: string;
@@ -125,12 +74,6 @@ interface InFlightDesignStart {
   promise: Promise<HandoffResultEnvelopeV2>;
 }
 
-interface DirectiveOverride {
-  action: OrchestratorAction;
-  reason: string;
-  condition?: BrowserCondition;
-}
-
 function hasPendingReply(turn: TurnRecord): turn is TurnRecord & { rawReplyText: string; reported: ReportedResult } {
   return (turn.dispatchState === "dispatched" || turn.dispatchState === "uncertain")
     && typeof turn.rawReplyText === "string" && turn.reported !== undefined;
@@ -141,45 +84,39 @@ export class BridgeService {
   private readonly store: BridgeStore;
   private readonly gitVerifier: GitVerifier;
   private readonly githubReconciler: GitHubReconciler;
-  private readonly browserChats = new Map<string, ChromeChat>();
-  /** Last visible change per browser turn, for stall detection. */
-  private readonly browserProgress = new Map<string, { progress: string; since: number }>();
-  /** Nudges this process sent per browser turn, in case the chat does not show them as expected. */
-  private readonly browserNudgesSent = new Map<string, number>();
-  /** Turns whose nudge this process typed but could not send yet. */
-  private readonly browserNudgeTyped = new Set<string>();
-  /** Per browser turn: the current episode of a chat that is not ready. */
-  private readonly browserRecovery = new Map<string, BrowserRecoveryState>();
-  /** When a claimed request was first seen neither in the composer nor in the transcript. */
-  private readonly browserUnsentSince = new Map<string, number>();
-  /** The latest GitHub check of a browser turn that publishes an update. */
-  private readonly browserPublicationChecks = new Map<string, BrowserPublicationCheck>();
-  private readonly browserLimits: BrowserRecoveryLimits = browserRecoveryLimits();
-  private readonly a2aClients = new Map<string, A2AClient>();
-  private readonly codexClients = new Map<string, CodexAppServerClient>();
-  private readonly acpClients = new Map<string, AcpSessionClient>();
+  private readonly transports: Map<TargetTransport, TransportAdapter<BridgeTargetConfig>>;
+  private readonly transportHost: TransportHostContext;
   private readonly inFlightMutations = new Set<string>();
   private readonly inFlightStarts = new Map<string, InFlightDesignStart>();
 
-  constructor(config: BridgeConfig) {
+  constructor(
+    config: BridgeConfig,
+    options?: { transports?: Map<TargetTransport, TransportAdapter<BridgeTargetConfig>> },
+  ) {
     this.config = config;
     const dbPath = join(config.dataDir, "bridge-state.sqlite");
     this.store = new BridgeStore(dbPath);
     this.gitVerifier = new GitVerifier(config.dataDir, config.git);
     this.githubReconciler = new GitHubReconciler(config.ghCliPath);
+    this.transports = options?.transports ?? createDefaultTransportAdapters();
+    this.transportHost = {
+      config: this.config,
+      store: this.store,
+      githubReconciler: this.githubReconciler,
+      resolveExecutionCwd: (session, fallbackCwd) => this.resolveExecutionCwd(session, fallbackCwd),
+      requireSession: (handoffId) => this.requireSession(handoffId),
+      requireLatestTurn: (handoffId, expectedTurnId) => this.requireLatestTurn(handoffId, expectedTurnId),
+      inspectHandoff: (params) => this.inspectHandoff(params),
+      finalizeSettledTurn: (params) => this.finalizeSettledTurn(params),
+      buildRunningOrUncertainResult: (session, turn, override) =>
+        this.buildRunningOrUncertainResult(session, turn, override),
+      buildEnvelopeFromRecords: (session, turn) => this.buildEnvelopeFromRecords(session, turn),
+    };
   }
 
   async close(): Promise<void> {
     this.store.close();
-    await Promise.all([
-      ...[...this.browserChats.values()].map((chat) => chat.close()),
-      ...[...this.codexClients.values()].map((client) => client.close()),
-      ...[...this.acpClients.values()].map((client) => client.close()),
-    ]);
-    this.browserChats.clear();
-    this.codexClients.clear();
-    this.acpClients.clear();
-    this.a2aClients.clear();
+    await Promise.all([...this.transports.values()].map((adapter) => adapter.close()));
   }
 
   private getTarget(targetId: string): BridgeTargetConfig {
@@ -194,82 +131,20 @@ export class BridgeService {
     return target;
   }
 
-  private browser(target: BrowserTargetConfig): ChromeChat {
-    const identity = parseBrowserSessionRoute(target.sessionUrl, target.basePath)?.identity ?? target.sessionUrl;
-    const key = JSON.stringify([identity, target.browserMcp.command, target.browserMcp.args]);
-    let chat = this.browserChats.get(key);
-    if (!chat) {
-      chat = new ChromeChat({ ...target.browserMcp, sessionUrl: target.sessionUrl, basePath: target.basePath,
-        navigationTimeoutMs: this.browserLimits.navigationTimeoutMs });
-      this.browserChats.set(key, chat);
+  private adapterFor(transport: TargetTransport): TransportAdapter<BridgeTargetConfig> {
+    const adapter = this.transports.get(transport);
+    if (!adapter) {
+      throw new BridgeError("INVALID_INPUT", `No transport adapter registered for "${transport}".`);
     }
-    return chat;
+    return adapter;
   }
 
-  private a2a(target: A2ATargetConfig): A2AClient {
-    const key = JSON.stringify([
-      normalizeA2ABaseUrl(target.url),
-      target.agentCardPath,
-      target.protocolVersion,
-      target.authTokenEnvVar,
-      target.authHeaderName,
-      target.headers,
-    ]);
-    let client = this.a2aClients.get(key);
-    if (!client) {
-      client = new A2AClient(target);
-      this.a2aClients.set(key, client);
-    }
-    return client;
-  }
-
-  private codex(target: CodexTargetConfig): CodexAppServerClient {
-    const key = JSON.stringify([
-      target.targetId,
-      target.command,
-      target.args,
-      target.cwd,
-      target.model,
-      target.effort,
-      target.approvalPolicy,
-      target.sandbox,
-    ]);
-    let client = this.codexClients.get(key);
-    if (!client) {
-      client = new CodexAppServerClient(target);
-      this.codexClients.set(key, client);
-    }
-    return client;
-  }
-
-  private acp(target: AcpTargetConfig): AcpSessionClient {
-    const key = JSON.stringify([
-      target.targetId,
-      target.agent,
-      target.command,
-      target.args,
-      target.cwd,
-      target.model,
-      target.modeId,
-      target.permissionMode,
-    ]);
-    let client = this.acpClients.get(key);
-    if (!client) {
-      client = new AcpSessionClient(target);
-      this.acpClients.set(key, client);
-    }
-    return client;
+  private adapterForTarget(target: BridgeTargetConfig): TransportAdapter<BridgeTargetConfig> {
+    return this.adapterFor(target.transport ?? "gateway");
   }
 
   private buildRemoteSessionKey(target: BridgeTargetConfig, handoffId: string): string {
-    if (target.transport === "desktop") {
-      throw new BridgeError("INVALID_INPUT", "Desktop targets require an explicit existing session binding.");
-    }
-    if (target.transport === "browser") return `browser:${target.sessionUrl}`;
-    if (target.transport === "a2a") return `a2a:${normalizeA2ABaseUrl(target.url)}#${handoffId}`;
-    if (target.transport === "codex") return `codex:${target.targetId}#${handoffId}`;
-    if (target.transport === "acp") return `acp:${resolveAcpLaunchCommand(target).agentLabel}#${handoffId}`;
-    return `agent:${target.agentId}:bridge-${handoffId.slice(5)}`;
+    return this.adapterForTarget(target).buildRemoteSessionKey(target, handoffId);
   }
 
   private sessionTransport(session: SessionRecord): TargetTransport {
@@ -278,41 +153,14 @@ export class BridgeService {
     if (key.startsWith("browser:")) return "browser";
     if (key.startsWith("a2a:")) return "a2a";
     if (key.startsWith("codex:")) return "codex";
+    if (key.startsWith("acpx:")) return "acpx" as TargetTransport;
     if (key.startsWith("acp:")) return "acp";
     return "gateway";
   }
 
   private sessionMatchesTarget(session: SessionRecord, target: BridgeTargetConfig): boolean {
-    const key = session.remoteSessionKey;
-    if (!key) return false;
-    if (target.transport === "desktop") {
-      return (
-        key.startsWith("desktop:claude:") &&
-        (!session.targetFingerprint || session.targetFingerprint === targetFingerprint(target))
-      );
-    }
-    if (target.transport === "browser") {
-      return (
-        key.startsWith("browser:") &&
-        sameBrowserSessionUrl(key.slice("browser:".length), target.sessionUrl, target.basePath)
-      );
-    }
-    if (target.transport === "a2a") {
-      return key === `a2a:${normalizeA2ABaseUrl(target.url)}#${session.handoffId}`;
-    }
-    if (target.transport === "codex") {
-      return key === `codex:${target.targetId}#${session.handoffId}`;
-    }
-    if (target.transport === "acp") {
-      return key === `acp:${resolveAcpLaunchCommand(target).agentLabel}#${session.handoffId}`;
-    }
-    return (
-      !key.startsWith("desktop:") &&
-      !key.startsWith("browser:") &&
-      !key.startsWith("a2a:") &&
-      !key.startsWith("codex:") &&
-      !key.startsWith("acp:")
-    );
+    if (!session.remoteSessionKey) return false;
+    return this.adapterForTarget(target).matchesSession(session, target);
   }
 
   private resolveExecutionCwd(session: SessionRecord, fallbackCwd?: string): string | undefined {
@@ -370,171 +218,7 @@ export class BridgeService {
     issueQuery?: string;
   }): Promise<PreflightResult> {
     const target = this.getTarget(params.targetId);
-    if (target.transport === "desktop") {
-      const sessions = listClaudeDesktopSessions(target);
-      const ready = sessions.filter((s) => s.canSend);
-      return {
-        targetId: params.targetId,
-        transport: "desktop",
-        gatewayHealthy: false,
-        targetHealthy: ready.length > 0,
-        authReady: ready.length > 0,
-        agentFound: sessions.length > 0,
-        availableAgentIds: sessions.map((s) => `${s.title} (${s.sessionId})`),
-        rivalPullRequests: await this.githubReconciler.findRivalPullRequests(params),
-        ...(ready.length === 0
-          ? {
-              remediation:
-                sessions.length === 0
-                  ? "No allowlisted Claude Desktop Code sessions were found in sessionDirectory."
-                  : `Allowlisted sessions found (${sessions.length}), but none are ready to send: ${sessions.map((s) => `${s.title}: ${s.sendBlockedReason ?? "not ready"}`).join("; ")}`,
-            }
-          : {}),
-      };
-    }
-    if (target.transport === "browser") {
-      await this.browser(target).read();
-      return {
-        targetId: params.targetId,
-        transport: "browser",
-        gatewayHealthy: false,
-        browserReady: true,
-        targetHealthy: true,
-        authReady: true,
-        agentFound: true,
-        availableAgentIds: [target.agentId],
-        rivalPullRequests: await this.githubReconciler.findRivalPullRequests(params),
-      };
-    }
-    if (target.transport === "a2a") {
-      const client = this.a2a(target);
-      let targetHealthy = false;
-      let authReady = false;
-      let agentCard: PreflightResult["agentCard"];
-      let availableAgentIds: string[] = [];
-      let remediation: string | undefined;
-      try {
-        const card = await client.discoverAgentCard(true);
-        targetHealthy = true;
-        authReady = true;
-        agentCard = card;
-        availableAgentIds = [card.name];
-      } catch (err) {
-        if (err instanceof BridgeError && err.code === "AUTH_LOGIN_REQUIRED") {
-          targetHealthy = false;
-          authReady = false;
-          remediation = err.remediation ?? err.message;
-        } else {
-          throw err;
-        }
-      }
-      return {
-        targetId: params.targetId,
-        transport: "a2a",
-        gatewayHealthy: false,
-        targetHealthy,
-        authReady,
-        agentFound: targetHealthy,
-        availableAgentIds,
-        ...(agentCard ? { agentCard } : {}),
-        rivalPullRequests: await this.githubReconciler.findRivalPullRequests(params),
-        ...(remediation ? { remediation } : {}),
-      };
-    }
-    if (target.transport === "codex") {
-      const status = await this.codex(target).preflight();
-      return {
-        targetId: params.targetId,
-        transport: "codex",
-        gatewayHealthy: false,
-        targetHealthy: status.healthy,
-        authReady: status.authReady,
-        agentFound: status.healthy,
-        availableAgentIds: ["codex"],
-        rivalPullRequests: await this.githubReconciler.findRivalPullRequests(params),
-        ...(status.remediation ? { remediation: status.remediation } : {}),
-      };
-    }
-    if (target.transport === "acp") {
-      let targetHealthy = false;
-      let authReady = false;
-      let availableAgentIds: string[] = [];
-      let remediation: string | undefined;
-      try {
-        const status = await this.acp(target).preflight();
-        targetHealthy = status.healthy;
-        authReady = status.authReady;
-        availableAgentIds = [status.agentLabel];
-      } catch (err) {
-        if (err instanceof BridgeError && err.code === "AUTH_LOGIN_REQUIRED") {
-          targetHealthy = false;
-          authReady = false;
-          remediation = err.remediation ?? err.message;
-        } else {
-          throw err;
-        }
-      }
-      return {
-        targetId: params.targetId,
-        transport: "acp",
-        gatewayHealthy: false,
-        targetHealthy,
-        authReady,
-        agentFound: targetHealthy,
-        availableAgentIds,
-        rivalPullRequests: await this.githubReconciler.findRivalPullRequests(params),
-        ...(remediation ? { remediation } : {}),
-      };
-    }
-    const client = new OpenClawGatewayClient(target, this.config.dataDir);
-    let gatewayHealthy = false;
-    let authReady = false;
-    let agentFound = false;
-    let defaultAgentId: string | undefined;
-    let availableAgentIds: string[] = [];
-    let remediation: string | undefined;
-
-    try {
-      const h = await client.health();
-      gatewayHealthy = h.ok;
-      authReady = h.ok;
-      if (gatewayHealthy) {
-        const roster = await client.listAgents();
-        defaultAgentId = roster.defaultId;
-        availableAgentIds = roster.agentIds;
-        agentFound =
-          roster.agentIds.length === 0 || roster.agentIds.includes(target.agentId);
-        if (!agentFound) {
-          remediation = `Configured agentId "${target.agentId}" not found on target "${params.targetId}". Available agents: ${roster.agentIds.join(", ")}.`;
-        }
-      }
-    } catch (err) {
-      if (err instanceof BridgeError && err.code === "AUTH_LOGIN_REQUIRED") {
-        gatewayHealthy = false;
-        authReady = false;
-        remediation = err.remediation ?? err.message;
-      } else {
-        throw err;
-      }
-    }
-
-    const rivalPullRequests = await this.githubReconciler.findRivalPullRequests({
-      repoId: params.repoId,
-      issueQuery: params.issueQuery,
-    });
-
-    return {
-      targetId: params.targetId,
-      transport: "gateway",
-      gatewayHealthy,
-      targetHealthy: gatewayHealthy,
-      authReady,
-      agentFound,
-      defaultAgentId,
-      availableAgentIds,
-      rivalPullRequests,
-      ...(remediation ? { remediation } : {}),
-    };
+    return await this.adapterForTarget(target).preflight(target, params, this.transportHost);
   }
 
   private async resolveSourceTree(
@@ -594,10 +278,12 @@ export class BridgeService {
       : undefined);
 
     const handoffId = `hoff_${randomUUID()}`;
+    const adapter = this.adapterForTarget(target);
     let isolatedWorktreePath: string | undefined;
     let effectiveLocalRepoPath = source.localRepoPath;
-    if (params.worktreeName && (target.transport === "codex" || target.transport === "acp")) {
-      const worktreeSourceRepo = source.localRepoPath ?? target.cwd;
+    if (params.worktreeName && adapter.supportsLocalWorktree) {
+      const targetCwd = "cwd" in target ? target.cwd : undefined;
+      const worktreeSourceRepo = source.localRepoPath ?? targetCwd;
       if (!worktreeSourceRepo) {
         throw new BridgeError(
           "INVALID_INPUT",
@@ -646,12 +332,7 @@ export class BridgeService {
           worktreeName: params.worktreeName,
         }
       : undefined;
-    const initialRemoteSessionUrl =
-      target.transport === "browser"
-        ? target.sessionUrl
-        : target.transport === "a2a"
-          ? normalizeA2ABaseUrl(target.url)
-          : undefined;
+    const initialRemoteSessionUrl = adapter.initialRemoteSessionUrl?.(target);
 
     const sessionRecord: SessionRecord = {
       handoffId,
@@ -1401,1151 +1082,16 @@ export class BridgeService {
       if (hasPendingReply(latestTurn)) return await this.verifyCheckpoint(session, latestTurn);
       const target = this.targetForSession(session);
       const waitBudgetMs = params.waitBudgetMs ?? this.config.defaultWaitBudgetMs ?? 30_000;
-      if (target.transport === "desktop") {
-        return await this.attachClaudeDesktopTurn(session, latestTurn, target, waitBudgetMs);
-      }
-      if (target.transport === "browser") {
-        return await this.attachBrowserTurn(session, latestTurn, target, waitBudgetMs);
-      }
-      if (target.transport === "a2a") {
-        return await this.attachA2ATurn(session, latestTurn, target, waitBudgetMs);
-      }
-      if (target.transport === "codex") {
-        return await this.attachCodexTurn(session, latestTurn, target, waitBudgetMs);
-      }
-      if (target.transport === "acp") {
-        return await this.attachAcpTurn(session, latestTurn, target, waitBudgetMs);
-      }
-      const client = new OpenClawGatewayClient(target, this.config.dataDir);
-      const deadline = Date.now() + waitBudgetMs;
-
-      // Only a prepared intent may be sent; reconcile uncertain submissions by reading.
-      let activeSession = this.requireSession(params.handoffId);
-      let activeTurn = this.requireLatestTurn(params.handoffId);
-
-      if (!activeTurn.runId) {
-        await this.reconcileUndispatchedTurn(activeSession, activeTurn, target, client);
-        activeSession = this.requireSession(params.handoffId);
-        activeTurn = this.requireLatestTurn(params.handoffId);
-      }
-
-      if (activeTurn.dispatchState === "settled" || activeTurn.dispatchState === "failed" || activeTurn.dispatchState === "aborted") {
-        return this.buildEnvelopeFromRecords(activeSession, activeTurn);
-      }
-
-      if (!activeTurn.runId || !activeSession.remoteSessionKey) {
-        return this.buildRunningOrUncertainResult(activeSession, activeTurn);
-      }
-
-      // Phase 2: Bounded wait slices (`cancel_wait` returns running without aborting remote job).
-      let terminalReplyText: string | undefined;
-      let runFailedError: string | undefined;
-      let runSettled = false;
-      let waitRecordMissing = false;
-
-      // Always perform at least one quick observation probe (even when waitBudgetMs === 0).
-      do {
-        const remaining = deadline - Date.now();
-        const sliceMs = waitBudgetMs === 0 ? 150 : Math.max(150, Math.min(25_000, remaining));
-        const obs = await client.waitRunSlice(activeTurn.runId, sliceMs);
-        if (obs.state === "not_found") {
-          waitRecordMissing = true;
-          break;
-        }
-        if (obs.state === "completed") {
-          runSettled = true;
-          terminalReplyText = obs.terminalReplyText;
-          break;
-        }
-        if (obs.state === "failed") {
-          runSettled = true;
-          runFailedError = obs.errorMessage ?? "Remote run failed.";
-          break;
-        }
-      } while (Date.now() < deadline);
-
-      // A terminal agent.wait snapshot expires on the Gateway. At most once per attach,
-      // consult its durable projection and bind the answer to this physical session and run.
-      if (!runFailedError && !terminalReplyText && activeSession.remoteSessionId &&
-          (latestTurn.runId || runSettled || waitRecordMissing)) {
-        const history = await client.readHistory(activeSession.remoteSessionKey, activeSession.remoteSessionId);
-        if (history.sessionKey === activeSession.remoteSessionKey && history.sessionId === activeSession.remoteSessionId) {
-          if (!runSettled && history.lastTerminalRun?.id === activeTurn.runId) {
-            runSettled = true;
-            if (history.lastTerminalRun.status !== "done") runFailedError = `Remote run ended with status ${history.lastTerminalRun.status}.`;
-          }
-          if (runSettled && !runFailedError) {
-            terminalReplyText = [...history.messages].reverse()
-              .find((m) => m.finalAnswer && m.runId === activeTurn.runId && m.text.trim())?.text;
-          }
-        }
-      }
-      if (!runSettled) {
-        if (waitRecordMissing) {
-          this.store.markTurnUncertain({ handoffId: activeSession.handoffId, turnId: activeTurn.turnId,
-            errorText: "Gateway no longer has this run's wait record or exact terminal history. Inspect the bound session before continuing.", now: new Date().toISOString() });
-          return this.buildRunningOrUncertainResult(this.requireSession(activeSession.handoffId), this.requireLatestTurn(activeSession.handoffId));
-        }
-        return this.buildRunningOrUncertainResult(activeSession, activeTurn);
-      }
-
-      // Phase 3: Run settled — correlate exact turn reply from chat.history + verify Git & PR state.
-      return await this.finalizeSettledTurn({
-        session: activeSession,
-        turn: activeTurn,
-        terminalReplyText,
-        runFailedError,
-      });
+      return await this.adapterForTarget(target).attachTurn(
+        session,
+        latestTurn,
+        target,
+        waitBudgetMs,
+        this.transportHost,
+      );
     } finally {
       this.inFlightMutations.delete(params.handoffId);
     }
-  }
-
-  private async attachClaudeDesktopTurn(
-    session: SessionRecord,
-    turn: TurnRecord,
-    target: ClaudeDesktopTargetConfig,
-    waitBudgetMs: number,
-  ): Promise<HandoffResultEnvelopeV2> {
-    const { handoffId } = session;
-    const { turnId } = turn;
-    const contract = session.envelope.claudeDesign;
-    if (!contract || contract.kind !== "claude_design") {
-      throw new BridgeError(
-        "INVALID_CONTRACT_CONFLICT",
-        `Handoff "${handoffId}" is missing its pinned Claude design contract.`,
-      );
-    }
-
-    const createParams = turn.createParamsJson
-      ? (JSON.parse(turn.createParamsJson) as {
-          metadataFile?: string;
-          transcriptFile?: string;
-          selectedRevision?: string;
-        })
-      : {};
-    const metadataFile =
-      createParams.metadataFile ??
-      discoverMetadataFiles(target.sessionDirectory).get(contract.desktopSessionId);
-    const transcriptFile =
-      createParams.transcriptFile ??
-      locateTranscriptFile(target.transcriptDirectories, contract.cliSessionId);
-    if (!metadataFile || !transcriptFile) {
-      throw new BridgeError(
-        "TARGET_UNAVAILABLE",
-        `Cannot locate metadata or transcript files for Claude session "${contract.desktopSessionId}" (${contract.cliSessionId}).`,
-      );
-    }
-
-    const controlDirectory =
-      target.controlDirectory ?? join(this.config.dataDir, "claude-design", target.targetId);
-
-    const req: ClaudeDesignSendRequest = {
-      ...(contract.contractVersion === 2 ? { contractVersion: 2 as const } : {}),
-      requestId: session.requestId,
-      handoffId,
-      turnId,
-      turnNumber: turn.turnNumber,
-      desktopSessionId: contract.desktopSessionId,
-      cliSessionId: contract.cliSessionId,
-      title: contract.chatTitle,
-      expectedCwd: contract.expectedCwd,
-      parentSessionId: contract.parentSessionId,
-      rootSessionId: contract.rootSessionId,
-      promptText: turn.promptText,
-      workspaceRoot: contract.workspaceRoot,
-      files: contract.files,
-      ...(contract.outputFiles ? { outputFiles: contract.outputFiles } : {}),
-      ...(contract.outputDirectories ? { outputDirectories: contract.outputDirectories } : {}),
-      ...(contract.designCanvas ? { designCanvas: contract.designCanvas } : {}),
-      controlDirectory,
-      metadataFile,
-      transcriptFile,
-    };
-
-    const recordDispatchIfNeeded = (providerMessageId?: string) => {
-      const currentTurn = this.requireLatestTurn(handoffId);
-      if (!currentTurn.runId && (providerMessageId || currentTurn.dispatchState === "uncertain")) {
-        this.store.recordDispatched({
-          handoffId,
-          turnId,
-          remoteSessionKey: session.remoteSessionKey ?? `desktop:claude:${contract.desktopSessionId}`,
-          remoteSessionId: contract.cliSessionId,
-          runId: providerMessageId
-            ? `claude-design:${providerMessageId}`
-            : `claude-design:${turn.idempotencyKey}`,
-          now: new Date().toISOString(),
-        });
-      }
-    };
-
-    let obs: ClaudeDesignObservationResult | undefined;
-    if (turn.dispatchState === "prepared") {
-      let claimed = false;
-      try {
-        obs = await sendClaudeDesignTask(
-          target,
-          req,
-          async () => {
-            if (!this.store.claimDispatch(handoffId, turnId)) {
-              throw new BridgeError("BUSY_ACTIVE_TURN", "Another coordinator owns this Claude design dispatch.");
-            }
-            claimed = true;
-          },
-          { configPath: this.config.configFilePath },
-        );
-        if (obs.providerMessageId) {
-          recordDispatchIfNeeded(obs.providerMessageId);
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (!claimed && this.requireLatestTurn(handoffId).dispatchState === "prepared") {
-          // Confirmed pre-send local refusal (zero messages sent!).
-          const refusal = buildLocalPreSendRefusalObservation({
-            handoffId,
-            requestId: session.requestId,
-            turnId,
-            turnNumber: turn.turnNumber,
-            target: {
-              desktopSessionId: contract.desktopSessionId,
-              cliSessionId: contract.cliSessionId,
-              title: contract.chatTitle,
-              cwd: contract.expectedCwd,
-              parentId: contract.parentSessionId,
-              rootId: contract.rootSessionId,
-            },
-            files: contract.files,
-            reason: message,
-            configPath: this.config.configFilePath,
-          });
-          this.store.settleTurn({
-            handoffId,
-            turnId,
-            lifecycleStatus: "failed",
-            dispatchState: "failed",
-            observed: {
-              reachableRefVerified: false,
-              reconciledPrState: "none",
-              verificationNotes: [message],
-              claudeDesign: refusal,
-            },
-            directive: {
-              action: "ESCALATE_TO_HUMAN",
-              reason: message,
-              remainingTurnBudget: null,
-            },
-            sameBlockerStreak: 0,
-            errorText: message,
-            allowPrepared: true,
-            now: new Date().toISOString(),
-          });
-          return this.buildEnvelopeFromRecords(
-            this.requireSession(handoffId),
-            this.requireLatestTurn(handoffId),
-          );
-        }
-        // Claim was already crossed: never resend, observe durable state instead!
-        obs = await observeClaudeDesignTask(target, req, {
-          observerWaitExpired: false,
-          configPath: this.config.configFilePath,
-        });
-      }
-    }
-
-    const deadline = Date.now() + waitBudgetMs;
-    for (;;) {
-      obs ??= await observeClaudeDesignTask(target, req, {
-        observerWaitExpired: false,
-        configPath: this.config.configFilePath,
-      });
-
-      if (obs.providerMessageId) {
-        recordDispatchIfNeeded(obs.providerMessageId);
-      }
-
-      if (obs.state === "completed") {
-        const designStarted = obs.observed.milestones.designStarted.observed;
-        const action: OrchestratorAction = designStarted ? "COMPLETE" : "ESCALATE_TO_HUMAN";
-        const reason = designStarted
-          ? obs.reason
-          : `${obs.reason} Design start is not evidenced (missing concrete design decision or first output).`;
-        this.store.settleTurn({
-          handoffId,
-          turnId,
-          lifecycleStatus: "settled",
-          dispatchState: "settled",
-          rawReplyText: obs.answer,
-          observed: {
-            reachableRefVerified: false,
-            reconciledPrState: "none",
-            verificationNotes: [reason],
-            claudeDesign: obs.observed,
-          },
-          directive: {
-            action,
-            reason,
-            remainingTurnBudget: null,
-          },
-          sameBlockerStreak: 0,
-          now: new Date().toISOString(),
-        });
-        return this.buildEnvelopeFromRecords(
-          this.requireSession(handoffId),
-          this.requireLatestTurn(handoffId),
-        );
-      }
-
-      if (obs.state === "refused" || obs.state === "failed") {
-        this.store.settleTurn({
-          handoffId,
-          turnId,
-          lifecycleStatus: "failed",
-          dispatchState: "failed",
-          observed: {
-            reachableRefVerified: false,
-            reconciledPrState: "none",
-            verificationNotes: [obs.reason],
-            claudeDesign: obs.observed,
-          },
-          directive: {
-            action: "ESCALATE_TO_HUMAN",
-            reason: obs.reason,
-            remainingTurnBudget: null,
-          },
-          sameBlockerStreak: 0,
-          errorText: obs.reason,
-          allowPrepared: true,
-          now: new Date().toISOString(),
-        });
-        return this.buildEnvelopeFromRecords(
-          this.requireSession(handoffId),
-          this.requireLatestTurn(handoffId),
-        );
-      }
-
-      if (obs.state === "uncertain") {
-        const observedPayload: ObservedResult = {
-          reachableRefVerified: false,
-          reconciledPrState: "none",
-          verificationNotes: [obs.reason],
-          claudeDesign: obs.observed,
-        };
-        const directive = {
-          action: "POLL_ATTACH" as const,
-          reason: obs.reason,
-          remainingTurnBudget: null,
-        };
-        this.store.markTurnUncertain({
-          handoffId,
-          turnId,
-          errorText: obs.reason,
-          observed: observedPayload,
-          directive,
-          now: new Date().toISOString(),
-        });
-        return this.inspectHandoff({ handoffId, expectedTurnId: turnId });
-      }
-
-      if (Date.now() >= deadline) {
-        const finalObs = await observeClaudeDesignTask(target, req, {
-          observerWaitExpired: true,
-          configPath: this.config.configFilePath,
-        });
-        const observedPayload: ObservedResult = {
-          reachableRefVerified: false,
-          reconciledPrState: "none",
-          verificationNotes: [finalObs.reason],
-          claudeDesign: finalObs.observed,
-        };
-        const directive = {
-          action: "POLL_ATTACH" as const,
-          reason: finalObs.reason,
-          remainingTurnBudget: null,
-        };
-        this.store.updateTurnObservation({
-          handoffId,
-          turnId,
-          observed: observedPayload,
-          directive,
-          now: new Date().toISOString(),
-        });
-        return this.inspectHandoff({ handoffId, expectedTurnId: turnId });
-      }
-
-      await delay(Math.min(150, Math.max(10, deadline - Date.now())));
-      obs = undefined;
-    }
-  }
-
-  /** How long this turn's visible state has stayed the same, across attaches in this process. */
-  private quietBrowserTurnMs(turnId: string, progress: string | undefined): number {
-    if (progress === undefined) return 0;
-    const now = Date.now();
-    const seen = this.browserProgress.get(turnId);
-    if (seen?.progress === progress) return now - seen.since;
-    this.browserProgress.set(turnId, { progress, since: now });
-    return 0;
-  }
-
-  /** Records a not-ready read of this turn's chat and decides what to do about it. */
-  private browserRecoveryStep(turnId: string, health: Exclude<BrowserPageHealth, "ready">): BrowserRecoveryStep {
-    const now = Date.now();
-    const state = noteUnhealthy(this.browserRecovery.get(turnId) ?? noteHealthy(), now);
-    this.browserRecovery.set(turnId, state);
-    return decideBrowserRecovery(state, health, now, this.browserLimits);
-  }
-
-  /**
-   * For a turn that authorized an update of an existing pull request, GitHub shows whether the
-   * push already happened, whatever the chat shows. Checked at most once per interval unless forced.
-   */
-  private async browserPublication(session: SessionRecord, turn: TurnRecord, force: boolean): Promise<BrowserPublicationCheck | undefined> {
-    const update = session.envelope.gitContext.updatePullRequest;
-    if (turn.kind !== "authorize_publish" || !update || !session.expectedTreeSha) return undefined;
-    const now = Date.now();
-    const last = this.browserPublicationChecks.get(turn.turnId);
-    if (last && (last.landed || (!force && now - last.at < this.browserLimits.publishCheckIntervalMs))) return last;
-    const pr = await this.githubReconciler.reconcilePullRequestUpdate({
-      repoId: session.repoId,
-      url: update.url,
-      expectedHeadSha: update.expectedHeadSha,
-      publishedTreeSha: session.expectedTreeSha,
-    });
-    const check: BrowserPublicationCheck = { at: now, note: pr.note };
-    if (pr.prState === "open_verified" && pr.headSha) {
-      check.landed = { url: pr.prUrl, headSha: pr.headSha };
-      this.store.recordPublicationLanded({ handoffId: session.handoffId, prUrl: pr.prUrl, now: new Date().toISOString() });
-    } else if (pr.prState === "uncertain_in_flight" && pr.headSha && pr.headSha !== update.expectedHeadSha.toLowerCase()) {
-      // The head moved, but not to the verified tree: someone else changed the pull request.
-      check.foreign = pr.note;
-    }
-    this.browserPublicationChecks.set(turn.turnId, check);
-    return check;
-  }
-
-  private async attachBrowserTurn(
-    session: SessionRecord,
-    turn: TurnRecord,
-    target: BrowserTargetConfig,
-    waitBudgetMs: number,
-  ): Promise<HandoffResultEnvelopeV2> {
-    const { handoffId } = session;
-    const { turnId, idempotencyKey } = turn;
-    const chat = this.browser(target);
-    const limits = this.browserLimits;
-    const deadline = Date.now() + waitBudgetMs;
-    let submitted = turn.dispatchState !== "prepared";
-    let accepted = turn.dispatchState === "dispatched" || Boolean(turn.runId);
-    let needsDispatchRecord = turn.dispatchState !== "dispatched";
-    let reply: string | undefined;
-    let markedUncertain = false;
-    /** Why this attach returns without a reply, when the bridge knows more than "still running". */
-    let waiting: BrowserWaiting | undefined;
-    /** Chrome DevTools MCP could not attach to Chrome. Nothing was observed, so the turn is unchanged. */
-    let unattached: ChromeFailure | undefined;
-    const recovery = {
-      idleStallMs: target.recovery?.idleStallMs ?? 180_000,
-      busyStallMs: target.recovery?.busyStallMs ?? 1_200_000,
-      maxNudges: target.recovery?.maxNudges ?? 2,
-    };
-    const requestText = wrapBrowserPrompt(idempotencyKey, turn.promptText);
-    const uncertain = (errorText: string) => {
-      markedUncertain = true;
-      this.store.markTurnUncertain({ handoffId, turnId, errorText, now: new Date().toISOString() });
-    };
-    /** Waits one poll interval inside the budget. False when the budget is spent. */
-    const pause = async () => {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return false;
-      await delay(Math.min(remaining, limits.pollMs));
-      return true;
-    };
-    const claimRequest = () => {
-      const claimed = this.store.claimDispatch(handoffId, turnId);
-      submitted = true; // A competing attach may already have claimed the same turn.
-      return claimed;
-    };
-
-    try {
-      let transientIdlePolls = 0;
-      for (;;) {
-        // The chat must be ready before anything in it is read as progress or anything is typed.
-        const view = await chat.observe(idempotencyKey);
-        if (view.health !== "ready") {
-          const step = this.browserRecoveryStep(turnId, view.health);
-          if (step.kind === "give_up") {
-            const state = this.browserRecovery.get(turnId)!;
-            waiting = { condition: step.condition, health: view.health, reloads: state.reloads };
-            break;
-          }
-          if (step.kind === "reload") {
-            const outcome = await chat.reload();
-            const state = noteReload(this.browserRecovery.get(turnId)!, outcome, Date.now());
-            this.browserRecovery.set(turnId, state);
-            waiting = { condition: view.health === "loading" ? "chat_loading" : "chat_disconnected", health: view.health, reloads: state.reloads };
-            if (outcome === "offline") continue; // The next round reports browser_offline.
-            if (!(await pause())) break;
-            continue;
-          }
-          waiting = { condition: step.condition, health: view.health, reloads: this.browserRecovery.get(turnId)!.reloads };
-          if (!(await pause())) break;
-          continue;
-        }
-        if (this.browserRecovery.get(turnId)?.unhealthySince !== undefined) {
-          // Time spent loading or disconnected is not Robo being quiet: the stall clock starts over.
-          this.browserProgress.delete(turnId);
-        }
-        this.browserRecovery.set(turnId, noteHealthy());
-        waiting = undefined;
-
-        if (!submitted) {
-          const outcome = await this.browserSend(() => chat.send(requestText, claimRequest));
-          if (outcome === "typed") waiting = { condition: "request_typed_unsent", health: "ready", reloads: 0 };
-          if (outcome !== "sent" && !(await pause())) break;
-          continue;
-        }
-
-        const receipt = inspectBrowserTurn(view.transcript!, idempotencyKey, accepted);
-        if (needsDispatchRecord && (receipt.state === "running" || receipt.state === "completed" || receipt.state === "failed")) {
-          this.store.recordDispatched({
-            handoffId, turnId, remoteSessionKey: `browser:${target.sessionUrl}`,
-            remoteSessionUrl: target.sessionUrl, runId: `browser:${idempotencyKey}`, now: new Date().toISOString(),
-          });
-          accepted = true;
-          needsDispatchRecord = false;
-          this.browserUnsentSince.delete(turnId);
-        }
-        if (receipt.state === "completed") {
-          this.forgetBrowserTurn(turnId);
-          reply = receipt.text;
-          break;
-        }
-
-        // Claimed, yet not in the transcript: either the request still waits in the composer, or it is in flight.
-        if (receipt.state === "absent") {
-          if (view.draft === "request") {
-            waiting = { condition: "request_typed_unsent", health: "ready", reloads: 0 };
-            if (!view.busy) {
-              if (this.store.browserResendClaimed(turnId)) {
-                uncertain("The bridge already pressed send once for this request, yet it is still in the composer and not in the transcript. Open the chat, press send yourself if the request is still unsent, then attach again.");
-                break;
-              }
-              const outcome = await this.browserSend(() =>
-                chat.submitTyped(requestText, () => this.store.claimBrowserResend(handoffId, turnId)));
-              if (outcome === "sent") continue;
-              if (outcome === "unclaimed") {
-                uncertain("The request is still in the composer, and the bridge may not send it again. Open the chat, press send yourself if it is still unsent, then attach again.");
-                break;
-              }
-            }
-            if (!(await pause())) break;
-            continue;
-          }
-          const since = this.browserUnsentSince.get(turnId) ?? Date.now();
-          this.browserUnsentSince.set(turnId, since);
-          if (Date.now() - since >= limits.unsentConfirmMs) {
-            uncertain("The request was claimed for sending, but the chat shows it neither in the composer nor in the transcript. Open the chat: if it is not there or queued, abort this handoff locally and start again.");
-            break;
-          }
-          if (!(await pause())) break;
-          continue;
-        }
-        this.browserUnsentSince.delete(turnId);
-
-        const quietMs = this.quietBrowserTurnMs(turnId, receipt.progress);
-        const idleStalled = receipt.state === "running" && receipt.idleWithoutAnswer && quietMs >= recovery.idleStallMs;
-        if (accepted && (receipt.state === "failed" || idleStalled)) {
-          const nudges = Math.max(receipt.nudges ?? 0, this.browserNudgesSent.get(turnId) ?? 0);
-          // A nudge can make Robo act again, so GitHub decides first whether a push already happened.
-          const publication = await this.browserPublication(session, turn, true);
-          if (publication?.foreign) {
-            uncertain(`${publication.foreign} The bridge does not nudge Robo while the pull request has a head it did not authorize. Inspect the pull request and the chat, then attach again.`);
-            break;
-          }
-          if (nudges >= recovery.maxNudges) {
-            const landed = publication?.landed
-              ? `The publication landed (${publication.landed.url} is at ${publication.landed.headSha} with the verified tree); only Robo's final reply, such as the pull request description edit, is missing. `
-              : "";
-            uncertain(landed + (receipt.state === "failed"
-              ? `Robo's reply could not be completed${nudges ? ` after ${nudges} bridge nudge(s)` : ""}. Open the chat, check what already happened, press Try again if it fits, then attach again without resending.`
-              : `Robo has been idle without answering for ${Math.round(quietMs / 60_000)} min${nudges ? ` after ${nudges} bridge nudge(s)` : ""}. Open the chat, then attach again without resending.`));
-            break;
-          }
-          // A nudge this process typed but could not send is finished, not counted again.
-          const typedBefore = this.browserNudgeTyped.has(turnId);
-          const outcome = await this.browserSend(() => chat.send(wrapBrowserNudge(idempotencyKey, publication?.landed), () => {
-            if (!typedBefore) this.browserNudgesSent.set(turnId, nudges + 1);
-            return true;
-          }));
-          if (outcome === "typed") this.browserNudgeTyped.add(turnId);
-          if (outcome === "sent") {
-            this.browserNudgeTyped.delete(turnId);
-            this.browserProgress.delete(turnId);
-          }
-          transientIdlePolls = 0;
-          if (outcome !== "sent" && !(await pause())) break;
-          continue;
-        }
-        if (receipt.state === "running" && !receipt.idleWithoutAnswer && quietMs >= recovery.busyStallMs) {
-          uncertain(`Robo has shown as working for ${Math.round(quietMs / 60_000)} min with no visible progress. A sub-session may be stuck: open the chat and its sub-sessions, press Try again on any reply that could not be completed, then attach again without resending.`);
-          break;
-        }
-        if (receipt.state === "running" || receipt.state === "pending") {
-          transientIdlePolls = 0;
-        }
-        if (receipt.state === "uncertain") {
-          if (receipt.transientIdle && waitBudgetMs > 0 && transientIdlePolls < 2) {
-            const remainingForConfirm = deadline - Date.now();
-            if (remainingForConfirm <= 0) {
-              if (accepted) break;
-            } else {
-              transientIdlePolls += 1;
-              await delay(Math.min(remainingForConfirm, limits.pollMs));
-              continue;
-            }
-          }
-          uncertain("The visible chat cannot tie a finished answer to this exact turn. Inspect the existing chat and attach again.");
-          break;
-        }
-        if (!(await pause())) {
-          if (receipt.state === "pending") {
-            uncertain("The sent turn is not yet confirmed in the configured chat. Reopen it and attach without resending.");
-          }
-          break;
-        }
-      }
-    } catch (error) {
-      if (!(error instanceof BridgeError)) throw error;
-      // Typing failed before anything reached the composer: the claim is undone, so the turn stays prepared.
-      if (error instanceof BrowserUnattachedBeforeTyping && this.store.releaseUnsentClaim(handoffId, turnId)) {
-        submitted = false;
-      }
-      if (!submitted) {
-        const attachAgain = isBrowserConnectFailure(error)
-          ? `Nothing was typed and the turn is still prepared: attach to ${handoffId} again once Chrome is attached, and the request is sent once then.`
-          : `When the chat is ready, attach to ${handoffId}.`;
-        throw new BridgeError(error.code, error.message, error.remediation ? `${error.remediation} ${attachAgain}` : attachAgain);
-      }
-      // A failed attach to Chrome read no page. It is not evidence about the turn, so its state stays as it is.
-      if (isBrowserConnectFailure(error)) unattached = error;
-      else uncertain(error.remediation ? `${error.message} ${error.remediation}` : error.message);
-    }
-    if (reply) return this.finalizeSettledTurn({ session, turn, terminalReplyText: reply });
-    const latest = this.requireLatestTurn(handoffId);
-    const current = this.requireSession(handoffId);
-    if (current.lifecycleStatus !== "running" && current.lifecycleStatus !== "uncertain") {
-      return this.buildEnvelopeFromRecords(current, latest);
-    }
-    let publication: BrowserPublicationCheck | undefined;
-    try {
-      publication = await this.browserPublication(session, turn, false);
-    } catch {
-      // GitHub is only extra evidence here. The chat state stands on its own.
-    }
-    return this.buildRunningOrUncertainResult(current, latest,
-      this.browserDirective(waiting, markedUncertain, publication?.landed, unattached));
-  }
-
-  /** Runs one send. A chat that stopped being ready before anything was claimed is read again. */
-  private async browserSend(send: () => Promise<SendOutcome>): Promise<SendOutcome | "not_ready"> {
-    try {
-      return await send();
-    } catch (error) {
-      if (error instanceof BrowserNotReady) return "not_ready";
-      throw error;
-    }
-  }
-
-  private forgetBrowserTurn(turnId: string): void {
-    this.browserProgress.delete(turnId);
-    this.browserNudgesSent.delete(turnId);
-    this.browserNudgeTyped.delete(turnId);
-    this.browserRecovery.delete(turnId);
-    this.browserUnsentSince.delete(turnId);
-    this.browserPublicationChecks.delete(turnId);
-  }
-
-  /** Turns what this attach learned about the browser into the directive the caller acts on. */
-  private browserDirective(
-    waiting: BrowserWaiting | undefined,
-    markedUncertain: boolean,
-    landed: { url: string; headSha: string } | undefined,
-    unattached?: ChromeFailure,
-  ): DirectiveOverride | undefined {
-    const published = landed
-      ? `The publication landed: ${landed.url} is at ${landed.headSha} with the verified tree, so do not authorize another publish. `
-      : "";
-    if (unattached) {
-      return { action: "POLL_ATTACH", condition: "browser_not_attached",
-        reason: `${published}${unattached.message} ${unattached.remediation ?? ""} No page was read, so the bridge left the turn as it was. ` +
-          "Call bridge_handoff_attach again (allow Chrome's remote debugging prompt if it shows); nothing is resent and no nudge is typed." };
-    }
-    if (waiting?.condition === "browser_offline" || waiting?.condition === "chat_unreachable") {
-      return { action: "RESTORE_BROWSER", condition: waiting.condition,
-        reason: published + browserRestoreStep(waiting.condition, waiting.health, waiting.reloads) };
-    }
-    // A reason recorded in this attach needs a person; the conditions below never override it.
-    if (markedUncertain) return undefined;
-    if (waiting?.condition === "chat_loading" || waiting?.condition === "chat_disconnected") {
-      const what = waiting.condition === "chat_loading" ? "is still loading" : "is reconnecting to its Gateway (it shows a saved conversation)";
-      return { action: "POLL_ATTACH", condition: waiting.condition,
-        reason: `${published}The chat ${what}. The bridge treats this as not yet observed, not as Robo stopping` +
-          (waiting.reloads ? `, and reloaded the tab ${waiting.reloads} time(s)` : "") +
-          `. Call bridge_handoff_attach again; nothing is resent and no nudge is typed while the chat is not ready.` };
-    }
-    if (waiting?.condition === "request_typed_unsent") {
-      return { action: "POLL_ATTACH", condition: "request_typed_unsent",
-        reason: `${published}The request is typed in the chat but not sent yet, because the chat could not send it. The bridge presses send once, as soon as the chat is ready and idle. Call bridge_handoff_attach again.` };
-    }
-    if (landed) {
-      return { action: "POLL_ATTACH", condition: "published_reply_pending",
-        reason: `${published}Robo's turn is still open, for example for the pull request description edit. Call bridge_handoff_attach again.` };
-    }
-    return undefined;
-  }
-
-  private async attachA2ATurn(
-    session: SessionRecord,
-    turn: TurnRecord,
-    target: A2ATargetConfig,
-    waitBudgetMs: number,
-  ): Promise<HandoffResultEnvelopeV2> {
-    const client = this.a2a(target);
-    const deadline = Date.now() + waitBudgetMs;
-    const remoteSessionKey = session.remoteSessionKey ?? this.buildRemoteSessionKey(target, session.handoffId);
-    const remoteSessionUrl = normalizeA2ABaseUrl(target.url);
-    let initialObs: A2ATurnObservation | undefined;
-
-    if (!turn.runId) {
-      if (turn.dispatchState !== "prepared") {
-        try {
-          initialObs = await client.findTaskByMessageId({
-            messageId: turn.idempotencyKey,
-            contextId: session.remoteSessionId,
-          });
-        } catch (err) {
-          if (err instanceof BridgeError && err.code === "AUTH_LOGIN_REQUIRED") throw err;
-        }
-        if (!initialObs || initialObs.kind !== "task") {
-          this.store.markTurnUncertain({
-            handoffId: session.handoffId,
-            turnId: turn.turnId,
-            errorText:
-              "Cannot confirm A2A submission receipt after interrupted dispatch. Inspect the remote A2A agent before continuing.",
-            now: new Date().toISOString(),
-          });
-          return this.buildRunningOrUncertainResult(
-            this.requireSession(session.handoffId),
-            this.requireLatestTurn(session.handoffId),
-          );
-        }
-        this.store.recordDispatched({
-          handoffId: session.handoffId,
-          turnId: turn.turnId,
-          remoteSessionKey,
-          remoteSessionId: initialObs.contextId ?? session.remoteSessionId,
-          remoteSessionUrl,
-          runId: initialObs.taskId,
-          now: new Date().toISOString(),
-        });
-      } else {
-        await client.discoverAgentCard();
-        if (!this.store.claimDispatch(session.handoffId, turn.turnId)) {
-          return this.buildRunningOrUncertainResult(
-            this.requireSession(session.handoffId),
-            this.requireLatestTurn(session.handoffId),
-          );
-        }
-        try {
-          initialObs = await client.sendMessage({
-            messageId: turn.idempotencyKey,
-            promptText: turn.promptText,
-            contextId: session.remoteSessionId,
-            handoffId: session.handoffId,
-          });
-        } catch (err) {
-          if (!(err instanceof BridgeError)) throw err;
-          this.store.markTurnUncertain({
-            handoffId: session.handoffId,
-            turnId: turn.turnId,
-            errorText: err.message,
-            now: new Date().toISOString(),
-          });
-          if (err.code === "AUTH_LOGIN_REQUIRED") throw err;
-          return this.buildRunningOrUncertainResult(
-            this.requireSession(session.handoffId),
-            this.requireLatestTurn(session.handoffId),
-          );
-        }
-
-        if (initialObs.kind === "message") {
-          this.store.recordDispatched({
-            handoffId: session.handoffId,
-            turnId: turn.turnId,
-            remoteSessionKey,
-            remoteSessionId: initialObs.contextId ?? session.remoteSessionId,
-            remoteSessionUrl,
-            runId: `a2a-msg:${initialObs.messageId}`,
-            now: new Date().toISOString(),
-          });
-          return await this.finalizeSettledTurn({
-            session: this.requireSession(session.handoffId),
-            turn: this.requireLatestTurn(session.handoffId),
-            terminalReplyText: initialObs.replyText,
-          });
-        }
-
-        this.store.recordDispatched({
-          handoffId: session.handoffId,
-          turnId: turn.turnId,
-          remoteSessionKey,
-          remoteSessionId: initialObs.contextId ?? session.remoteSessionId,
-          remoteSessionUrl,
-          runId: initialObs.taskId,
-          now: new Date().toISOString(),
-        });
-      }
-    }
-
-    let activeSession = this.requireSession(session.handoffId);
-    const activeTurn = this.requireLatestTurn(session.handoffId);
-    if (!activeTurn.runId) {
-      return this.buildRunningOrUncertainResult(activeSession, activeTurn);
-    }
-
-    let pendingObs: A2ATurnObservation | { kind: "not_found" } | undefined = initialObs;
-    for (;;) {
-      const obs = pendingObs ?? (await client.getTask(activeTurn.runId));
-      pendingObs = undefined;
-
-      if (obs.kind === "not_found") {
-        this.store.markTurnUncertain({
-          handoffId: activeSession.handoffId,
-          turnId: activeTurn.turnId,
-          errorText: `Remote A2A agent has no task record for "${activeTurn.runId}".`,
-          now: new Date().toISOString(),
-        });
-        return this.buildRunningOrUncertainResult(
-          this.requireSession(activeSession.handoffId),
-          this.requireLatestTurn(activeSession.handoffId),
-        );
-      }
-
-      if (obs.kind === "message") {
-        return await this.finalizeSettledTurn({
-          session: activeSession,
-          turn: activeTurn,
-          terminalReplyText: obs.replyText,
-        });
-      }
-
-      if (obs.contextId && !activeSession.remoteSessionId) {
-        this.store.bindRemoteSessionId(activeSession.handoffId, obs.contextId, new Date().toISOString());
-        activeSession = this.requireSession(activeSession.handoffId);
-      }
-
-      if (obs.state === "completed") {
-        return await this.finalizeSettledTurn({
-          session: activeSession,
-          turn: activeTurn,
-          terminalReplyText: obs.replyText,
-        });
-      }
-      if (obs.state === "input_required") {
-        return await this.finalizeSettledTurn({
-          session: activeSession,
-          turn: activeTurn,
-          terminalReplyText:
-            obs.replyText || "Remote A2A agent requested additional input (TASK_STATE_INPUT_REQUIRED).",
-          a2aInputRequired: true,
-        });
-      }
-      if (obs.state === "failed" || obs.state === "auth_required") {
-        return await this.finalizeSettledTurn({
-          session: activeSession,
-          turn: activeTurn,
-          runFailedError: obs.errorMessage ?? "Remote A2A task failed.",
-        });
-      }
-      if (obs.state === "canceled") {
-        this.store.markAborted(
-          activeSession.handoffId,
-          activeTurn.turnId,
-          "Remote A2A task was canceled.",
-          new Date().toISOString(),
-          activeTurn.dispatchState,
-        );
-        return this.buildEnvelopeFromRecords(
-          this.requireSession(activeSession.handoffId),
-          this.requireLatestTurn(activeSession.handoffId),
-        );
-      }
-
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        return this.buildRunningOrUncertainResult(activeSession, activeTurn);
-      }
-      await delay(Math.min(400, remaining));
-    }
-  }
-
-  private async attachCodexTurn(
-    session: SessionRecord,
-    turn: TurnRecord,
-    target: CodexTargetConfig,
-    waitBudgetMs: number,
-  ): Promise<HandoffResultEnvelopeV2> {
-    const client = this.codex(target);
-    const deadline = Date.now() + waitBudgetMs;
-    const cwd = this.resolveExecutionCwd(session, target.cwd);
-    const remoteSessionKey = session.remoteSessionKey ?? this.buildRemoteSessionKey(target, session.handoffId);
-
-    if (!turn.runId) {
-      if (turn.dispatchState !== "prepared") {
-        if (!session.remoteSessionId) {
-          this.store.markTurnUncertain({
-            handoffId: session.handoffId,
-            turnId: turn.turnId,
-            errorText: "Codex handoff was interrupted before a thread ID was recorded.",
-            now: new Date().toISOString(),
-          });
-          return this.buildRunningOrUncertainResult(
-            this.requireSession(session.handoffId),
-            this.requireLatestTurn(session.handoffId),
-          );
-        }
-        const found = await client.findTurnByClientMessageId({
-          threadId: session.remoteSessionId,
-          clientUserMessageId: turn.idempotencyKey,
-          cwd,
-        });
-        if (!found) {
-          this.store.markTurnUncertain({
-            handoffId: session.handoffId,
-            turnId: turn.turnId,
-            errorText: "Codex thread has no matching turn for this submission's clientUserMessageId.",
-            now: new Date().toISOString(),
-          });
-          return this.buildRunningOrUncertainResult(
-            this.requireSession(session.handoffId),
-            this.requireLatestTurn(session.handoffId),
-          );
-        }
-        this.store.recordDispatched({
-          handoffId: session.handoffId,
-          turnId: turn.turnId,
-          remoteSessionKey,
-          remoteSessionId: session.remoteSessionId,
-          runId: found.turnId,
-          now: new Date().toISOString(),
-        });
-      } else {
-        const threadId = await client.ensureThread({ threadId: session.remoteSessionId, cwd });
-        if (!session.remoteSessionId) {
-          this.store.bindRemoteSessionId(session.handoffId, threadId, new Date().toISOString());
-        }
-        if (!this.store.claimDispatch(session.handoffId, turn.turnId)) {
-          return this.buildRunningOrUncertainResult(
-            this.requireSession(session.handoffId),
-            this.requireLatestTurn(session.handoffId),
-          );
-        }
-        try {
-          const started = await client.startTurn({
-            threadId,
-            clientUserMessageId: turn.idempotencyKey,
-            promptText: turn.promptText,
-            cwd,
-          });
-          this.store.recordDispatched({
-            handoffId: session.handoffId,
-            turnId: turn.turnId,
-            remoteSessionKey,
-            remoteSessionId: threadId,
-            runId: started.turnId,
-            now: new Date().toISOString(),
-          });
-        } catch (err) {
-          if (!(err instanceof BridgeError)) throw err;
-          this.store.markTurnUncertain({
-            handoffId: session.handoffId,
-            turnId: turn.turnId,
-            errorText: err.message,
-            now: new Date().toISOString(),
-          });
-          if (err.code === "AUTH_LOGIN_REQUIRED") throw err;
-          return this.buildRunningOrUncertainResult(
-            this.requireSession(session.handoffId),
-            this.requireLatestTurn(session.handoffId),
-          );
-        }
-      }
-    }
-
-    const activeSession = this.requireSession(session.handoffId);
-    const activeTurn = this.requireLatestTurn(session.handoffId);
-    if (!activeTurn.runId || !activeSession.remoteSessionId) {
-      return this.buildRunningOrUncertainResult(activeSession, activeTurn);
-    }
-
-    do {
-      const remaining = deadline - Date.now();
-      const sliceMs = waitBudgetMs === 0 ? 50 : Math.max(50, Math.min(25_000, remaining));
-      const obs = await client.waitTurnSlice({
-        threadId: activeSession.remoteSessionId,
-        turnId: activeTurn.runId,
-        sliceMs,
-        cwd,
-      });
-      if (obs.state === "completed") {
-        return await this.finalizeSettledTurn({
-          session: activeSession,
-          turn: activeTurn,
-          terminalReplyText: obs.replyText,
-        });
-      }
-      if (obs.state === "failed") {
-        return await this.finalizeSettledTurn({
-          session: activeSession,
-          turn: activeTurn,
-          runFailedError: obs.errorMessage,
-        });
-      }
-      if (obs.state === "interrupted") {
-        this.store.markAborted(
-          activeSession.handoffId,
-          activeTurn.turnId,
-          "Codex turn was interrupted.",
-          new Date().toISOString(),
-          activeTurn.dispatchState,
-        );
-        return this.buildEnvelopeFromRecords(
-          this.requireSession(activeSession.handoffId),
-          this.requireLatestTurn(activeSession.handoffId),
-        );
-      }
-      if (obs.state === "not_found") {
-        this.store.markTurnUncertain({
-          handoffId: activeSession.handoffId,
-          turnId: activeTurn.turnId,
-          errorText: "Codex app-server no longer has a record of this turn ID.",
-          now: new Date().toISOString(),
-        });
-        return this.buildRunningOrUncertainResult(
-          this.requireSession(activeSession.handoffId),
-          this.requireLatestTurn(activeSession.handoffId),
-        );
-      }
-    } while (Date.now() < deadline);
-
-    return this.buildRunningOrUncertainResult(activeSession, activeTurn);
-  }
-
-  private async attachAcpTurn(
-    session: SessionRecord,
-    turn: TurnRecord,
-    target: AcpTargetConfig,
-    waitBudgetMs: number,
-  ): Promise<HandoffResultEnvelopeV2> {
-    const client = this.acp(target);
-    const deadline = Date.now() + waitBudgetMs;
-    const cwd = this.resolveExecutionCwd(session, target.cwd);
-    const remoteSessionKey = session.remoteSessionKey ?? this.buildRemoteSessionKey(target, session.handoffId);
-
-    if (!turn.runId) {
-      if (turn.dispatchState !== "prepared") {
-        this.store.markTurnUncertain({
-          handoffId: session.handoffId,
-          turnId: turn.turnId,
-          errorText:
-            "ACP stdio turn was interrupted before dispatch completion; refusing automatic replay to prevent duplicate execution.",
-          now: new Date().toISOString(),
-        });
-        return this.buildRunningOrUncertainResult(
-          this.requireSession(session.handoffId),
-          this.requireLatestTurn(session.handoffId),
-        );
-      }
-
-      const sessionId = await client.ensureSession({ sessionId: session.remoteSessionId, cwd });
-      if (!session.remoteSessionId) {
-        this.store.bindRemoteSessionId(session.handoffId, sessionId, new Date().toISOString());
-      }
-      if (!this.store.claimDispatch(session.handoffId, turn.turnId)) {
-        return this.buildRunningOrUncertainResult(
-          this.requireSession(session.handoffId),
-          this.requireLatestTurn(session.handoffId),
-        );
-      }
-      const runId = `acp:${turn.idempotencyKey}`;
-      await client.startPrompt({
-        sessionId,
-        runId,
-        promptText: turn.promptText,
-        cwd,
-      });
-      this.store.recordDispatched({
-        handoffId: session.handoffId,
-        turnId: turn.turnId,
-        remoteSessionKey,
-        remoteSessionId: sessionId,
-        runId,
-        now: new Date().toISOString(),
-      });
-    }
-
-    const activeSession = this.requireSession(session.handoffId);
-    const activeTurn = this.requireLatestTurn(session.handoffId);
-    if (!activeTurn.runId) {
-      return this.buildRunningOrUncertainResult(activeSession, activeTurn);
-    }
-
-    do {
-      const remaining = deadline - Date.now();
-      const sliceMs = waitBudgetMs === 0 ? 50 : Math.max(50, Math.min(25_000, remaining));
-      const obs = await client.waitPromptSlice(activeTurn.runId, sliceMs);
-      if (obs.state === "completed") {
-        return await this.finalizeSettledTurn({
-          session: activeSession,
-          turn: activeTurn,
-          terminalReplyText: obs.replyText,
-        });
-      }
-      if (obs.state === "failed") {
-        return await this.finalizeSettledTurn({
-          session: activeSession,
-          turn: activeTurn,
-          runFailedError: obs.errorMessage,
-        });
-      }
-      if (obs.state === "cancelled") {
-        this.store.markAborted(
-          activeSession.handoffId,
-          activeTurn.turnId,
-          "ACP prompt was cancelled.",
-          new Date().toISOString(),
-          activeTurn.dispatchState,
-        );
-        return this.buildEnvelopeFromRecords(
-          this.requireSession(activeSession.handoffId),
-          this.requireLatestTurn(activeSession.handoffId),
-        );
-      }
-      if (obs.state === "not_found") {
-        this.store.markTurnUncertain({
-          handoffId: activeSession.handoffId,
-          turnId: activeTurn.turnId,
-          errorText: "ACP client restarted while prompt was active; inspect local repository state before continuing.",
-          now: new Date().toISOString(),
-        });
-        return this.buildRunningOrUncertainResult(
-          this.requireSession(activeSession.handoffId),
-          this.requireLatestTurn(activeSession.handoffId),
-        );
-      }
-    } while (Date.now() < deadline);
-
-    return this.buildRunningOrUncertainResult(activeSession, activeTurn);
   }
 
   async continueHandoff(params: {
@@ -2985,47 +1531,13 @@ export class BridgeService {
       return this.buildEnvelopeFromRecords(this.requireSession(session.handoffId), this.requireLatestTurn(session.handoffId));
     }
     const target = this.targetForSession(session);
-    if (target.transport === "desktop") {
-      throw new BridgeError(
-        "INVALID_CONTRACT_CONFLICT",
-        "An existing Claude Desktop session cannot be force-cancelled safely by the bridge. Pass localOnly=true to close local tracking without affecting the live chat.",
-      );
-    }
-    if (target.transport === "browser") {
-      throw new BridgeError("INVALID_CONTRACT_CONFLICT", "A browser chat cannot safely stop a specific run. Inspect the chat; localOnly=true closes tracking without stopping Robo.");
-    }
-    if (!session.remoteSessionKey || !turn.runId) {
-      throw new BridgeError("RECONCILIATION_UNCERTAIN", "Cannot abort without an accepted run ID. Attach to this handoff to reconcile its submission.");
-    }
-    if (target.transport === "a2a") {
-      if (!turn.runId.startsWith("a2a-msg:")) {
-        if (!(await this.a2a(target).cancelTask(turn.runId))) {
-          throw new BridgeError("RECONCILIATION_UNCERTAIN", "Remote A2A agent did not confirm cancellation of this task. Attach to observe its outcome.");
-        }
-      }
-      this.store.markAborted(session.handoffId, turn.turnId, params.reason ?? "Aborted by local orchestrator.", new Date().toISOString(), turn.dispatchState);
-      return this.buildEnvelopeFromRecords(this.requireSession(session.handoffId), this.requireLatestTurn(session.handoffId));
-    }
-    if (target.transport === "codex") {
-      if (!session.remoteSessionId || !(await this.codex(target).interruptTurn(session.remoteSessionId, turn.runId, this.resolveExecutionCwd(session, target.cwd)))) {
-        throw new BridgeError("RECONCILIATION_UNCERTAIN", "Codex app-server did not confirm turn interruption. Attach to observe its outcome.");
-      }
-      this.store.markAborted(session.handoffId, turn.turnId, params.reason ?? "Aborted by local orchestrator.", new Date().toISOString(), turn.dispatchState);
-      return this.buildEnvelopeFromRecords(this.requireSession(session.handoffId), this.requireLatestTurn(session.handoffId));
-    }
-    if (target.transport === "acp") {
-      if (!session.remoteSessionId || !(await this.acp(target).cancelPrompt(session.remoteSessionId, turn.runId))) {
-        throw new BridgeError("RECONCILIATION_UNCERTAIN", "ACP agent did not confirm prompt cancellation. Attach to observe its outcome.");
-      }
-      this.store.markAborted(session.handoffId, turn.turnId, params.reason ?? "Aborted by local orchestrator.", new Date().toISOString(), turn.dispatchState);
-      return this.buildEnvelopeFromRecords(this.requireSession(session.handoffId), this.requireLatestTurn(session.handoffId));
-    }
-    const client = new OpenClawGatewayClient(target, this.config.dataDir);
-    if (!await client.abortRun(session.remoteSessionKey, turn.runId)) {
-      throw new BridgeError("RECONCILIATION_UNCERTAIN", "Gateway did not confirm cancellation of this run. Attach to observe its outcome.");
-    }
-    this.store.markAborted(session.handoffId, turn.turnId, params.reason ?? "Aborted by local orchestrator.", new Date().toISOString());
-    return this.buildEnvelopeFromRecords(this.requireSession(session.handoffId), this.requireLatestTurn(session.handoffId));
+    return await this.adapterForTarget(target).abortTurn(
+      session,
+      turn,
+      target,
+      { reason: params.reason },
+      this.transportHost,
+    );
   }
 
   /**
@@ -3092,91 +1604,6 @@ export class BridgeService {
         `Closed by the operator as failed: ${reason}` +
         (turn.errorText ? ` (bridge state before closing: ${turn.errorText})` : ""),
     });
-  }
-
-  private async reconcileUndispatchedTurn(
-    session: SessionRecord,
-    turn: TurnRecord,
-    target: GatewayTargetConfig,
-    client: OpenClawGatewayClient,
-  ): Promise<void> {
-    const { handoffId, remoteSessionKey } = session;
-    const { turnId } = turn;
-    const recordUncertain = (errorText: string) =>
-      this.store.markTurnUncertain({ handoffId, turnId, errorText, now: new Date().toISOString() });
-    const recordAccepted = (runId: string, key: string, sessionId?: string) =>
-      this.store.recordDispatched({
-        handoffId, turnId, runId, remoteSessionKey: key, remoteSessionId: sessionId,
-        remoteSessionUrl: buildPrettySessionUrl({ originUrl: target.url, agentId: target.agentId, label: session.title, sessionKey: key }),
-        now: new Date().toISOString(),
-      });
-
-    // Older 'dispatch_pending' rows predate the pre-I/O claim and may have reached the Gateway.
-    if (turn.dispatchState !== "prepared") {
-      if (!remoteSessionKey) {
-        recordUncertain("The original submission has no recorded session key. Inspect the Gateway before starting another handoff.");
-        return;
-      }
-      const expectedRunId = turn.kind === "initial" ? undefined : turn.idempotencyKey;
-      let history;
-      try {
-        history = await client.readHistory(remoteSessionKey, session.remoteSessionId, expectedRunId);
-      } catch (err) {
-        if (!(err instanceof BridgeError) || err.code === "AUTH_LOGIN_REQUIRED") throw err;
-        recordUncertain(`Cannot confirm submission in Gateway history: ${err.message}`);
-        return;
-      }
-      // Initial runs use a Gateway-generated UUID; followups use the chat.send idempotency key.
-      // Only the exact stored user submission or an input receipt proves which run was accepted.
-      const matching = history.messages.filter((m) =>
-        m.role === "user" && m.text === turn.promptText && m.runId && (!expectedRunId || m.runId === expectedRunId));
-      const runId = history.acceptedRunId ?? (matching.length === 1 ? matching[0]?.runId : undefined);
-      if (history.sessionKey !== remoteSessionKey || !history.sessionId ||
-          (session.remoteSessionId && session.remoteSessionId !== history.sessionId) || !runId) {
-        recordUncertain("No exact acceptance record for this turn in the bound Gateway session. Inspect the session or attach again when its receipt becomes visible.");
-        return;
-      }
-      recordAccepted(runId, remoteSessionKey, history.sessionId);
-      return;
-    }
-
-    // Fail authentication read-only, while the never-submitted intent is still safe to resume.
-    await client.health();
-    const initialParams = turn.kind === "initial" && turn.createParamsJson
-      ? JSON.parse(turn.createParamsJson) as Parameters<OpenClawGatewayClient["createSession"]>[0] : undefined;
-    if (!remoteSessionKey || (turn.kind === "initial" && initialParams?.key !== remoteSessionKey)) {
-      throw new BridgeError("INVALID_INPUT", "Prepared turn has no matching target session key.");
-    }
-    if (!this.store.claimDispatch(handoffId, turnId)) return;
-    let result;
-    try {
-      result = initialParams ? await client.createSession(initialParams) : await client.sendChat({
-        sessionKey: remoteSessionKey, sessionId: session.remoteSessionId,
-        agentId: target.agentId, message: turn.promptText, idempotencyKey: turn.idempotencyKey,
-      });
-    } catch (err) {
-      if (!(err instanceof BridgeError)) throw err;
-      recordUncertain(err.message);
-      if (err.code === "AUTH_LOGIN_REQUIRED") throw err;
-      return;
-    }
-    if ("key" in result && result.key !== remoteSessionKey) {
-      recordUncertain("Gateway returned a different session key than the prepared handoff. Inspect the original submission.");
-      return;
-    }
-    if ("runError" in result && result.runError && !result.runId) {
-      const error = `Gateway rejected the opening turn: ${JSON.stringify(result.runError)}`;
-      this.store.settleTurn({ handoffId, turnId, lifecycleStatus: "failed", dispatchState: "failed",
-        observed: { reachableRefVerified: false, reconciledPrState: "none", verificationNotes: [error] },
-        directive: { action: "ESCALATE_TO_HUMAN", reason: error, remainingTurnBudget: null },
-        sameBlockerStreak: 0, errorText: error, now: new Date().toISOString() });
-      return;
-    }
-    if (result.runId) {
-      recordAccepted(result.runId, remoteSessionKey, "sessionId" in result ? result.sessionId : session.remoteSessionId);
-    } else {
-      recordUncertain("Gateway returned a session without a run ID. Attach to look for this exact submission.");
-    }
   }
 
   private async finalizeSettledTurn(params: {
