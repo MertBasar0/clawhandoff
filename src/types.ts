@@ -96,6 +96,47 @@ export interface BrowserTargetConfig {
   };
 }
 
+export interface A2AExtensionDeclaration {
+  uri: string;
+  description?: string;
+  required?: boolean;
+  params?: Record<string, unknown>;
+}
+
+export interface A2AVerifiedArtifactRecord {
+  name?: string;
+  sha256?: string;
+  uri?: string;
+  mimeType?: string;
+  status?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface A2AObservedExtensionResult {
+  protocolVersion: "1.0" | "0.3";
+  transportMode: "sse" | "poll";
+  requestedExtensions: string[];
+  activatedExtensions: string[];
+  verifiedHandoffExtensionActive: boolean;
+  verifiedArtifacts?: A2AVerifiedArtifactRecord[];
+}
+
+export interface DeliveryDiagnosis {
+  phase: "pre_send" | "in_flight" | "post_send";
+  sent: "no" | "unknown" | "yes";
+  category:
+    | "auth"
+    | "permission"
+    | "contract"
+    | "network"
+    | "timeout"
+    | "provider_busy"
+    | "provider_error";
+  retrySafe: boolean;
+  summary: string;
+  remediation?: string;
+}
+
 export interface A2ATargetConfig {
   transport: "a2a";
   targetId: string;
@@ -105,6 +146,12 @@ export interface A2ATargetConfig {
   agentCardPath?: string;
   /** A2A wire binding version ("auto" inspects the Agent Card). */
   protocolVersion?: "auto" | "1.0" | "0.3";
+  /** Long-running task observation mode ("auto" uses SSE when the Agent Card advertises capabilities.streaming=true, else polling). */
+  streaming?: "auto" | "sse" | "poll";
+  /** Optional A2A extension URIs requested via A2A-Extensions (v1.0) / X-A2A-Extensions (v0.3). */
+  requestedExtensions?: string[];
+  /** Mandatory A2A extension URIs; fail closed with CONTRACT_VIOLATION if the server does not activate every listed URI. */
+  requiredExtensions?: string[];
   /** Environment variable holding the Bearer token or API key secret. */
   authTokenEnvVar?: string;
   /** Custom header name when authTokenEnvVar carries an API key instead of Authorization: Bearer. */
@@ -268,6 +315,8 @@ export interface ObservedResult {
   reconciledPrUrl?: string;
   verificationNotes?: string[];
   claudeDesign?: ClaudeDesignObservedResult;
+  a2a?: A2AObservedExtensionResult;
+  deliveryDiagnosis?: DeliveryDiagnosis;
 }
 
 export type OrchestratorAction =
@@ -409,6 +458,8 @@ export interface PreflightResult {
     protocolVersion: "1.0" | "0.3";
     rpcUrl: string;
     streaming?: boolean;
+    extensions?: A2AExtensionDeclaration[];
+    negotiatedExtensions?: string[];
   };
   rivalPullRequests: RivalPrWarning[];
   remediation?: string;

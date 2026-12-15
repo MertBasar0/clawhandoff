@@ -44,8 +44,10 @@ import {
 } from "./transports/index.js";
 import {
   BridgeError,
+  type A2AObservedExtensionResult,
   type BridgeConfig,
   type BridgeTargetConfig,
+  type DeliveryDiagnosis,
   type HandoffResultEnvelopeV2,
   type HandoffSummary,
   type LifecycleStatus,
@@ -1514,8 +1516,10 @@ export class BridgeService {
     terminalReplyText?: string;
     runFailedError?: string;
     a2aInputRequired?: boolean;
+    a2aObserved?: A2AObservedExtensionResult;
+    deliveryDiagnosis?: DeliveryDiagnosis;
   }): Promise<HandoffResultEnvelopeV2> {
-    const { session, turn, runFailedError, a2aInputRequired } = params;
+    const { session, turn, runFailedError, a2aInputRequired, a2aObserved, deliveryDiagnosis } = params;
     const rawReply =
       params.terminalReplyText?.trim()
         ? params.terminalReplyText
@@ -1539,6 +1543,8 @@ export class BridgeService {
         reconciledPrState: prCheck.prState,
         reconciledPrUrl: prCheck.prUrl,
         verificationNotes: [runFailedError],
+        ...(a2aObserved ? { a2a: a2aObserved } : {}),
+        ...(deliveryDiagnosis ? { deliveryDiagnosis } : {}),
       };
       const evalRes = evaluateOrchestratorDirective({
         mode: session.mode,
@@ -1583,10 +1589,14 @@ export class BridgeService {
     if (saved.turnId !== turn.turnId || !hasPendingReply(saved)) {
       return this.inspectHandoff({ handoffId: session.handoffId, expectedTurnId: turn.turnId });
     }
-    return await this.verifyCheckpoint(session, saved);
+    return await this.verifyCheckpoint(session, saved, { a2aObserved, deliveryDiagnosis });
   }
 
-  private async verifyCheckpoint(session: SessionRecord, turn: TurnRecord & { rawReplyText: string; reported: ReportedResult }): Promise<HandoffResultEnvelopeV2> {
+  private async verifyCheckpoint(
+    session: SessionRecord,
+    turn: TurnRecord & { rawReplyText: string; reported: ReportedResult },
+    extras?: { a2aObserved?: A2AObservedExtensionResult; deliveryDiagnosis?: DeliveryDiagnosis },
+  ): Promise<HandoffResultEnvelopeV2> {
     const reported = turn.reported;
     const pubLedger = this.store.getPublicationLedger(session.handoffId);
     const localCandidateSha = session.publisherOwner === "remote_gated" && !session.envelope.requestedCapabilities.allowBranchPush &&
@@ -1596,6 +1606,12 @@ export class BridgeService {
     let observed: ObservedResult;
     try {
       observed = await this.observeCandidate(session, candidateRef, reported);
+      if (extras?.a2aObserved) {
+        observed = { ...observed, a2a: extras.a2aObserved };
+      }
+      if (extras?.deliveryDiagnosis) {
+        observed = { ...observed, deliveryDiagnosis: extras.deliveryDiagnosis };
+      }
       if (observed.verificationError) throw new BridgeError("RECONCILIATION_UNCERTAIN", observed.verificationError);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1643,12 +1659,16 @@ export class BridgeService {
     const pubLedger = this.store.getPublicationLedger(session.handoffId);
     const verificationPending = hasPendingReply(turn);
     const status = turn.dispatchState === "uncertain" && !verificationPending ? "uncertain" : "running";
-    const observed: ObservedResult = turn.observed ?? {
+    const baseObserved: ObservedResult = turn.observed ?? {
       reachableRefVerified: false,
       reconciledPrState: verificationPending && pubLedger.prState === "none" ? "unknown" : pubLedger.prState,
       reconciledPrUrl: pubLedger.prUrl,
       ...(turn.errorText ? { verificationNotes: [turn.errorText] } : {}),
     };
+    const observed: ObservedResult =
+      override?.deliveryDiagnosis && !baseObserved.deliveryDiagnosis
+        ? { ...baseObserved, deliveryDiagnosis: override.deliveryDiagnosis }
+        : baseObserved;
     const evaluated = evaluateOrchestratorDirective({
       mode: session.mode,
       lifecycleStatus: status,

@@ -136,6 +136,9 @@ const A2ATargetSchema = z
       .regex(/^\/?(?!\/)(?!.*:\/\/)[^?#\\\s]+$/, "Use a clean relative Agent Card path without scheme, query, or fragment.")
       .optional(),
     protocolVersion: z.enum(["auto", "1.0", "0.3"]).optional(),
+    streaming: z.enum(["auto", "sse", "poll"]).optional(),
+    requestedExtensions: z.array(z.string().trim().min(1).max(512)).max(32).optional(),
+    requiredExtensions: z.array(z.string().trim().min(1).max(512)).max(32).optional(),
     authTokenEnvVar: z.string().min(1).optional(),
     authHeaderName: z.string().min(1).optional(),
     headers: z.record(z.string(), z.string()).optional(),

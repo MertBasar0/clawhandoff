@@ -1,4 +1,4 @@
-export { A2AClient } from "./a2a-client.js";
+export { A2AClient, CLAWHANDOFF_VERIFIED_HANDOFF_EXTENSION_URI } from "./a2a-client.js";
 export { AcpSessionClient, resolveAcpLaunchCommand } from "./acp-client.js";
 export { AcpxSessionClient, extractTextFromAcpxWatchMessage } from "./acpx-client.js";
 export { loadAcpxRuntimeModule } from "./acpx-loader.js";

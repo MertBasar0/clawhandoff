@@ -21,6 +21,9 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
       normalizeA2ABaseUrl(target.url),
       target.agentCardPath,
       target.protocolVersion,
+      target.streaming,
+      target.requestedExtensions,
+      target.requiredExtensions,
       target.authTokenEnvVar,
       target.authHeaderName,
       target.headers,
@@ -131,7 +134,9 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
           now: new Date().toISOString(),
         });
       } else {
-        await client.discoverAgentCard();
+        const card = await client.discoverAgentCard();
+        const preferSse =
+          target.streaming === "sse" || (target.streaming !== "poll" && card.streaming === true);
         if (!ctx.store.claimDispatch(session.handoffId, turn.turnId)) {
           return ctx.buildRunningOrUncertainResult(
             ctx.requireSession(session.handoffId),
@@ -139,12 +144,34 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
           );
         }
         try {
-          initialObs = await client.sendMessage({
-            messageId: turn.idempotencyKey,
-            promptText: turn.promptText,
-            contextId: session.remoteSessionId,
-            handoffId: session.handoffId,
-          });
+          if (preferSse) {
+            const streamRes = await client.sendMessageStream({
+              messageId: turn.idempotencyKey,
+              promptText: turn.promptText,
+              contextId: session.remoteSessionId,
+              handoffId: session.handoffId,
+              waitBudgetMs: Math.max(200, deadline - Date.now()),
+            });
+            if (streamRes.kind === "unsupported") {
+              initialObs = await client.sendMessage({
+                messageId: turn.idempotencyKey,
+                promptText: turn.promptText,
+                contextId: session.remoteSessionId,
+                handoffId: session.handoffId,
+              });
+            } else if (streamRes.kind === "not_found") {
+              throw new BridgeError("TARGET_UNAVAILABLE", "A2A streaming endpoint returned task not found.");
+            } else {
+              initialObs = streamRes;
+            }
+          } else {
+            initialObs = await client.sendMessage({
+              messageId: turn.idempotencyKey,
+              promptText: turn.promptText,
+              contextId: session.remoteSessionId,
+              handoffId: session.handoffId,
+            });
+          }
         } catch (err) {
           if (!(err instanceof BridgeError)) throw err;
           ctx.store.markTurnUncertain({
@@ -153,7 +180,7 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
             errorText: err.message,
             now: new Date().toISOString(),
           });
-          if (err.code === "AUTH_LOGIN_REQUIRED") throw err;
+          if (err.code === "AUTH_LOGIN_REQUIRED" || err.code === "CONTRACT_VIOLATION") throw err;
           return ctx.buildRunningOrUncertainResult(
             ctx.requireSession(session.handoffId),
             ctx.requireLatestTurn(session.handoffId),
@@ -174,6 +201,7 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
             session: ctx.requireSession(session.handoffId),
             turn: ctx.requireLatestTurn(session.handoffId),
             terminalReplyText: initialObs.replyText,
+            a2aObserved: initialObs.a2aObserved,
           });
         }
 
@@ -195,10 +223,31 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
       return ctx.buildRunningOrUncertainResult(activeSession, activeTurn);
     }
 
+    const card = await client.discoverAgentCard();
+    let sseSubAllowed =
+      target.streaming === "sse" || (target.streaming !== "poll" && card.streaming === true);
     let pendingObs: A2ATurnObservation | { kind: "not_found" } | undefined = initialObs;
     for (;;) {
-      const obs = pendingObs ?? (await client.getTask(activeTurn.runId));
-      pendingObs = undefined;
+      let obs: A2ATurnObservation | { kind: "not_found" };
+      if (pendingObs) {
+        obs = pendingObs;
+        pendingObs = undefined;
+      } else if (sseSubAllowed) {
+        const remainingForSub = Math.max(100, deadline - Date.now());
+        const subRes = await client.subscribeToTask({
+          taskId: activeTurn.runId,
+          contextId: activeSession.remoteSessionId,
+          waitBudgetMs: remainingForSub,
+        });
+        if (subRes.kind === "unsupported") {
+          sseSubAllowed = false;
+          obs = await client.getTask(activeTurn.runId);
+        } else {
+          obs = subRes;
+        }
+      } else {
+        obs = await client.getTask(activeTurn.runId);
+      }
 
       if (obs.kind === "not_found") {
         ctx.store.markTurnUncertain({
@@ -218,6 +267,7 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
           session: activeSession,
           turn: activeTurn,
           terminalReplyText: obs.replyText,
+          a2aObserved: obs.a2aObserved,
         });
       }
 
@@ -231,6 +281,7 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
           session: activeSession,
           turn: activeTurn,
           terminalReplyText: obs.replyText,
+          a2aObserved: obs.a2aObserved,
         });
       }
       if (obs.state === "input_required") {
@@ -240,6 +291,7 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
           terminalReplyText:
             obs.replyText || "Remote A2A agent requested additional input (TASK_STATE_INPUT_REQUIRED).",
           a2aInputRequired: true,
+          a2aObserved: obs.a2aObserved,
         });
       }
       if (obs.state === "failed" || obs.state === "auth_required") {
@@ -247,6 +299,7 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
           session: activeSession,
           turn: activeTurn,
           runFailedError: obs.errorMessage ?? "Remote A2A task failed.",
+          a2aObserved: obs.a2aObserved,
         });
       }
       if (obs.state === "canceled") {

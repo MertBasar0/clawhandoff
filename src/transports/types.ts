@@ -2,8 +2,10 @@ import type { BrowserCondition } from "../browser-health.js";
 import type { GitHubReconciler } from "../github-reconciler.js";
 import type { BridgeStore } from "../store.js";
 import type {
+  A2AObservedExtensionResult,
   BridgeConfig,
   BridgeTargetConfig,
+  DeliveryDiagnosis,
   HandoffResultEnvelopeV2,
   OrchestratorAction,
   PreflightResult,
@@ -16,6 +18,7 @@ export interface DirectiveOverride {
   action: OrchestratorAction;
   reason: string;
   condition?: BrowserCondition;
+  deliveryDiagnosis?: DeliveryDiagnosis;
 }
 
 export interface TransportHostContext {
@@ -32,6 +35,8 @@ export interface TransportHostContext {
     terminalReplyText?: string;
     runFailedError?: string;
     a2aInputRequired?: boolean;
+    a2aObserved?: A2AObservedExtensionResult;
+    deliveryDiagnosis?: DeliveryDiagnosis;
   }): Promise<HandoffResultEnvelopeV2>;
   buildRunningOrUncertainResult(
     session: SessionRecord,

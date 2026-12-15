@@ -1,6 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { normalizeA2ABaseUrl } from "./config.js";
-import { BridgeError, type A2ATargetConfig } from "./types.js";
+import {
+  BridgeError,
+  type A2AExtensionDeclaration,
+  type A2AObservedExtensionResult,
+  type A2ATargetConfig,
+  type A2AVerifiedArtifactRecord,
+} from "./types.js";
+
+/** Domain-agnostic optional A2A extension URI for structured verified handoff artifacts. */
+export const CLAWHANDOFF_VERIFIED_HANDOFF_EXTENSION_URI = "urn:clawhandoff:verified-handoff:v1";
 
 export interface ResolvedAgentCard {
   name: string;
@@ -8,6 +17,8 @@ export interface ResolvedAgentCard {
   protocolVersion: "1.0" | "0.3";
   rpcUrl: string;
   streaming?: boolean;
+  extensions?: A2AExtensionDeclaration[];
+  negotiatedExtensions?: string[];
 }
 
 export type A2AObservedTaskState =
@@ -24,6 +35,7 @@ export type A2ATurnObservation =
       messageId: string;
       contextId?: string;
       replyText: string;
+      a2aObserved?: A2AObservedExtensionResult;
     }
   | {
       kind: "task";
@@ -32,7 +44,14 @@ export type A2ATurnObservation =
       state: A2AObservedTaskState;
       replyText?: string;
       errorMessage?: string;
+      verifiedArtifacts?: A2AVerifiedArtifactRecord[];
+      a2aObserved?: A2AObservedExtensionResult;
     };
+
+export type A2AStreamAttemptResult =
+  | A2ATurnObservation
+  | { kind: "unsupported" }
+  | { kind: "not_found" };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -145,6 +164,77 @@ function normalizeTaskState(rawState: unknown): A2AObservedTaskState {
   }
 }
 
+const SHA256_RE = /^[a-f0-9]{64}$/i;
+
+function parseVerifiedArtifactItem(raw: unknown): A2AVerifiedArtifactRecord | undefined {
+  const rec = asRecord(raw);
+  if (!rec) return undefined;
+  const shaRaw = readString(rec, "sha256") ?? readString(rec, "digest");
+  const sha256 = shaRaw && SHA256_RE.test(shaRaw) ? shaRaw.toLowerCase() : undefined;
+  const name = readString(rec, "name") ?? readString(rec, "artifactId") ?? readString(rec, "id");
+  const uri = readString(rec, "uri") ?? readString(rec, "path");
+  const mimeType = readString(rec, "mimeType") ?? readString(rec, "mediaType");
+  const status = readString(rec, "status") ?? readString(rec, "verificationStatus");
+  const metadata = asRecord(rec.metadata) ?? undefined;
+  if (!name && !sha256 && !uri && !status) return undefined;
+  return {
+    ...(name ? { name } : {}),
+    ...(sha256 ? { sha256 } : {}),
+    ...(uri ? { uri } : {}),
+    ...(mimeType ? { mimeType } : {}),
+    ...(status ? { status } : {}),
+    ...(metadata ? { metadata } : {}),
+  };
+}
+
+function extractVerifiedArtifactsFromList(rawArtifacts: unknown): A2AVerifiedArtifactRecord[] {
+  if (!Array.isArray(rawArtifacts)) return [];
+  const out: A2AVerifiedArtifactRecord[] = [];
+  for (const rawArtifact of rawArtifacts) {
+    const artifact = asRecord(rawArtifact);
+    if (!artifact) continue;
+    const meta = asRecord(artifact.metadata);
+    const extMeta = asRecord(meta?.[CLAWHANDOFF_VERIFIED_HANDOFF_EXTENSION_URI]);
+    if (extMeta) {
+      if (Array.isArray(extMeta.artifacts)) {
+        for (const entry of extMeta.artifacts) {
+          const parsed = parseVerifiedArtifactItem(entry);
+          if (parsed) out.push(parsed);
+        }
+      } else {
+        const parsed = parseVerifiedArtifactItem({
+          name: readString(artifact, "name") ?? readString(artifact, "artifactId"),
+          ...extMeta,
+        });
+        if (parsed) out.push(parsed);
+      }
+    }
+    const parts = Array.isArray(artifact.parts) ? artifact.parts : Array.isArray(artifact.content) ? artifact.content : [];
+    for (const rawPart of parts) {
+      const part = asRecord(rawPart);
+      const data = asRecord(part?.data);
+      if (!data) continue;
+      if (Array.isArray(data.artifacts)) {
+        for (const entry of data.artifacts) {
+          const parsed = parseVerifiedArtifactItem(entry);
+          if (parsed) out.push(parsed);
+        }
+      } else if (
+        readString(data, "sha256") ||
+        readString(data, "verificationStatus") ||
+        readString(data, "extensionUri") === CLAWHANDOFF_VERIFIED_HANDOFF_EXTENSION_URI
+      ) {
+        const parsed = parseVerifiedArtifactItem({
+          name: readString(artifact, "name") ?? readString(artifact, "artifactId"),
+          ...data,
+        });
+        if (parsed) out.push(parsed);
+      }
+    }
+  }
+  return out;
+}
+
 function parseTaskObservation(task: Record<string, unknown>): A2ATurnObservation {
   const taskId = readString(task, "id");
   if (!taskId) {
@@ -155,12 +245,14 @@ function parseTaskObservation(task: Record<string, unknown>): A2ATurnObservation
   const state = normalizeTaskState(status?.state);
   const replyText = extractTaskReplyText(task) || undefined;
   const statusMsg = extractMessageText(status?.message);
+  const verifiedArtifacts = extractVerifiedArtifactsFromList(task.artifacts);
   return {
     kind: "task",
     taskId,
     contextId,
     state,
     replyText,
+    ...(verifiedArtifacts.length > 0 ? { verifiedArtifacts } : {}),
     errorMessage:
       state === "failed" || state === "auth_required"
         ? statusMsg || `Remote A2A task ended in state "${String(status?.state ?? state)}".`
@@ -259,6 +351,7 @@ export class A2AClient {
     endpointUrl: URL,
     protocolVersion?: "1.0" | "0.3",
     includeJsonContentType = false,
+    options?: { accept?: string; requestedExtensions?: string[] },
   ): Record<string, string> {
     if (endpointUrl.origin !== this.approvedUrl.origin || endpointUrl.protocol !== this.approvedUrl.protocol) {
       throw new BridgeError(
@@ -267,7 +360,7 @@ export class A2AClient {
       );
     }
     const headers: Record<string, string> = {
-      Accept: "application/json",
+      Accept: options?.accept ?? "application/json",
       ...(this.target.headers ?? {}),
     };
     if (includeJsonContentType) {
@@ -275,6 +368,10 @@ export class A2AClient {
     }
     if (protocolVersion === "1.0") {
       headers["A2A-Version"] = "1.0";
+    }
+    if (options?.requestedExtensions && options.requestedExtensions.length > 0) {
+      const extHeader = protocolVersion === "0.3" ? "X-A2A-Extensions" : "A2A-Extensions";
+      headers[extHeader] = options.requestedExtensions.join(", ");
     }
     if (this.target.authTokenEnvVar) {
       const token = process.env[this.target.authTokenEnvVar]?.trim();
@@ -297,17 +394,30 @@ export class A2AClient {
   private async fetchApproved(
     rawUrl: string,
     source: string,
-    init: { method: "GET" | "POST"; protocolVersion?: "1.0" | "0.3"; body?: string },
+    init: {
+      method: "GET" | "POST";
+      protocolVersion?: "1.0" | "0.3";
+      body?: string;
+      accept?: string;
+      requestedExtensions?: string[];
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    },
   ): Promise<{ url: string; response: Response }> {
     const approvedEndpoint = this.resolveApprovedEndpointUrl(rawUrl, source);
-    const headers = this.buildHeaders(approvedEndpoint, init.protocolVersion, init.body !== undefined);
+    const headers = this.buildHeaders(approvedEndpoint, init.protocolVersion, init.body !== undefined, {
+      accept: init.accept,
+      requestedExtensions: init.requestedExtensions,
+    });
     const url = approvedEndpoint.toString();
+    const timeoutSignal = AbortSignal.timeout(init.timeoutMs ?? this.timeoutMs);
+    const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
     const response = await fetch(url, {
       method: init.method,
       headers,
       ...(init.body !== undefined ? { body: init.body } : {}),
       redirect: "manual",
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal,
     });
     if (response.status >= 300 && response.status < 400) {
       throw new BridgeError(
@@ -316,6 +426,118 @@ export class A2AClient {
       );
     }
     return { url, response };
+  }
+
+  private parseCardExtensions(capabilities: Record<string, unknown> | null): A2AExtensionDeclaration[] {
+    if (!Array.isArray(capabilities?.extensions)) return [];
+    const parsed: A2AExtensionDeclaration[] = [];
+    for (const rawExt of capabilities.extensions) {
+      const ext = asRecord(rawExt);
+      const uri = readString(ext, "uri");
+      if (!uri) continue;
+      const description = readString(ext, "description");
+      const required = typeof ext?.required === "boolean" ? ext.required : undefined;
+      const params = asRecord(ext?.params) ?? undefined;
+      parsed.push({
+        uri,
+        ...(description ? { description } : {}),
+        ...(required !== undefined ? { required } : {}),
+        ...(params ? { params } : {}),
+      });
+    }
+    return parsed;
+  }
+
+  private computeRequestedExtensions(card: ResolvedAgentCard): string[] {
+    const requested: string[] = [];
+    const addUnique = (uri: string) => {
+      const trimmed = uri.trim();
+      if (trimmed && !requested.includes(trimmed)) requested.push(trimmed);
+    };
+    for (const uri of this.target.requiredExtensions ?? []) addUnique(uri);
+    for (const uri of this.target.requestedExtensions ?? []) addUnique(uri);
+    if (card.extensions?.some((ext) => ext.uri === CLAWHANDOFF_VERIFIED_HANDOFF_EXTENSION_URI)) {
+      addUnique(CLAWHANDOFF_VERIFIED_HANDOFF_EXTENSION_URI);
+    }
+    return requested;
+  }
+
+  private assertCardExtensionCompatibility(extensions: A2AExtensionDeclaration[]): string[] {
+    const declaredSupported = new Set<string>([
+      CLAWHANDOFF_VERIFIED_HANDOFF_EXTENSION_URI,
+      ...(this.target.requestedExtensions ?? []),
+      ...(this.target.requiredExtensions ?? []),
+    ]);
+    const unsupportedRequired = extensions
+      .filter((ext) => ext.required === true && !declaredSupported.has(ext.uri))
+      .map((ext) => ext.uri);
+    if (unsupportedRequired.length > 0) {
+      throw new BridgeError(
+        "CONTRACT_VIOLATION",
+        `A2A target "${this.target.targetId}" requires extension(s) not declared in target config: ${unsupportedRequired.join(", ")}.`,
+        `Add supported URI(s) to requestedExtensions/requiredExtensions on target "${this.target.targetId}" only if this workflow honors their contract.`,
+      );
+    }
+    const cardUris = new Set(extensions.map((ext) => ext.uri));
+    const missingClientRequired = (this.target.requiredExtensions ?? []).filter((uri) => !cardUris.has(uri));
+    if (missingClientRequired.length > 0) {
+      throw new BridgeError(
+        "CONTRACT_VIOLATION",
+        `A2A target "${this.target.targetId}" Agent Card does not advertise required extension(s): ${missingClientRequired.join(", ")}.`,
+      );
+    }
+    const negotiated: string[] = [];
+    for (const uri of [
+      ...(this.target.requiredExtensions ?? []),
+      ...(this.target.requestedExtensions ?? []),
+      CLAWHANDOFF_VERIFIED_HANDOFF_EXTENSION_URI,
+    ]) {
+      if (cardUris.has(uri) && !negotiated.includes(uri)) {
+        negotiated.push(uri);
+      }
+    }
+    return negotiated;
+  }
+
+  private extractActivatedExtensions(response: Response, requested: string[]): string[] {
+    const raw =
+      response.headers.get("a2a-extensions") ??
+      response.headers.get("x-a2a-extensions") ??
+      "";
+    const activated = raw
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+    const uniqueActivated = [...new Set(activated)];
+    const required = this.target.requiredExtensions ?? [];
+    const missingRequired = required.filter((uri) => !uniqueActivated.includes(uri));
+    if (missingRequired.length > 0) {
+      throw new BridgeError(
+        "CONTRACT_VIOLATION",
+        `A2A server for "${this.target.targetId}" did not activate required extension(s): ${missingRequired.join(", ")} (requested: ${requested.join(", ") || "none"}, activated: ${uniqueActivated.join(", ") || "none"}).`,
+      );
+    }
+    return uniqueActivated;
+  }
+
+  private buildA2AObserved(
+    card: ResolvedAgentCard,
+    transportMode: "sse" | "poll",
+    requestedExtensions: string[],
+    activatedExtensions: string[],
+    verifiedArtifacts?: A2AVerifiedArtifactRecord[],
+  ): A2AObservedExtensionResult {
+    const verifiedHandoffExtensionActive = activatedExtensions.includes(
+      CLAWHANDOFF_VERIFIED_HANDOFF_EXTENSION_URI,
+    );
+    return {
+      protocolVersion: card.protocolVersion,
+      transportMode,
+      requestedExtensions,
+      activatedExtensions,
+      verifiedHandoffExtensionActive,
+      ...(verifiedArtifacts && verifiedArtifacts.length > 0 ? { verifiedArtifacts } : {}),
+    };
   }
 
   async discoverAgentCard(forceRefresh = false): Promise<ResolvedAgentCard> {
@@ -398,6 +620,8 @@ export class A2AClient {
     const version = readString(card, "version");
     const capabilities = asRecord(card.capabilities);
     const streaming = typeof capabilities?.streaming === "boolean" ? capabilities.streaming : undefined;
+    const extensions = this.parseCardExtensions(capabilities);
+    const negotiatedExtensions = this.assertCardExtensionCompatibility(extensions);
     const configuredVersion = this.target.protocolVersion ?? "auto";
 
     // A2A v1.0 supportedInterfaces array
@@ -423,6 +647,8 @@ export class A2AClient {
           protocolVersion: resolvedProto,
           rpcUrl: this.resolveApprovedEndpointUrl(ifaceUrl, "RPC endpoint").toString(),
           streaming,
+          ...(extensions.length > 0 ? { extensions } : {}),
+          ...(negotiatedExtensions.length > 0 ? { negotiatedExtensions } : {}),
         };
       }
     }
@@ -455,6 +681,8 @@ export class A2AClient {
       protocolVersion: resolvedProto,
       rpcUrl: this.resolveApprovedEndpointUrl(rpcUrl, "RPC endpoint").toString(),
       streaming,
+      ...(extensions.length > 0 ? { extensions } : {}),
+      ...(negotiatedExtensions.length > 0 ? { negotiatedExtensions } : {}),
     };
   }
 
@@ -462,7 +690,13 @@ export class A2AClient {
     card: ResolvedAgentCard,
     method: string,
     params: Record<string, unknown>,
-  ): Promise<{ result?: unknown; error?: { code?: number; message: string } }> {
+  ): Promise<{
+    result?: unknown;
+    error?: { code?: number; message: string };
+    requestedExtensions: string[];
+    activatedExtensions: string[];
+  }> {
+    const requestedExtensions = this.computeRequestedExtensions(card);
     const body = JSON.stringify({
       jsonrpc: "2.0",
       id: randomUUID(),
@@ -475,6 +709,7 @@ export class A2AClient {
         method: "POST",
         protocolVersion: card.protocolVersion,
         body,
+        requestedExtensions,
       }));
     } catch (err) {
       if (err instanceof BridgeError) throw err;
@@ -509,6 +744,8 @@ export class A2AClient {
           code: typeof errObj.code === "number" ? errObj.code : undefined,
           message: readString(errObj, "message") ?? JSON.stringify(errObj),
         },
+        requestedExtensions,
+        activatedExtensions: [],
       };
     }
 
@@ -519,7 +756,378 @@ export class A2AClient {
       );
     }
 
-    return { result: envelope?.result };
+    const activatedExtensions = this.extractActivatedExtensions(response, requestedExtensions);
+    return { result: envelope?.result, requestedExtensions, activatedExtensions };
+  }
+
+  private buildSendRpcParams(
+    card: ResolvedAgentCard,
+    params: { messageId: string; promptText: string; contextId?: string; handoffId: string },
+    streaming: boolean,
+  ): Record<string, unknown> {
+    const isV1 = card.protocolVersion === "1.0";
+    if (isV1) {
+      return {
+        message: {
+          messageId: params.messageId,
+          role: "ROLE_USER",
+          parts: [{ text: params.promptText }],
+          ...(params.contextId ? { contextId: params.contextId } : {}),
+        },
+        ...(streaming ? {} : { configuration: { returnImmediately: true } }),
+        metadata: {
+          handoffId: params.handoffId,
+        },
+      };
+    }
+    return {
+      message: {
+        kind: "message",
+        messageId: params.messageId,
+        role: "user",
+        parts: [{ kind: "text", text: params.promptText }],
+        ...(params.contextId ? { contextId: params.contextId } : {}),
+      },
+      ...(streaming ? {} : { configuration: { blocking: false } }),
+      metadata: {
+        handoffId: params.handoffId,
+      },
+    };
+  }
+
+  private async consumeSseStream(
+    card: ResolvedAgentCard,
+    method: string,
+    rpcParams: Record<string, unknown>,
+    options: { waitBudgetMs: number; knownTaskId?: string; knownContextId?: string },
+  ): Promise<A2AStreamAttemptResult> {
+    const requestedExtensions = this.computeRequestedExtensions(card);
+    const body = JSON.stringify({
+      jsonrpc: "2.0",
+      id: randomUUID(),
+      method,
+      params: rpcParams,
+    });
+    const controller = new AbortController();
+    const budgetMs = Math.max(50, options.waitBudgetMs);
+    const budgetTimer = setTimeout(() => controller.abort(), budgetMs);
+    let response: Response;
+    try {
+      ({ response } = await this.fetchApproved(card.rpcUrl, "SSE endpoint", {
+        method: "POST",
+        protocolVersion: card.protocolVersion,
+        body,
+        accept: "text/event-stream, application/json",
+        requestedExtensions,
+        signal: controller.signal,
+        timeoutMs: Math.max(this.timeoutMs, budgetMs + 5_000),
+      }));
+    } catch (err) {
+      clearTimeout(budgetTimer);
+      if (err instanceof BridgeError) throw err;
+      if (controller.signal.aborted && options.knownTaskId) {
+        return {
+          kind: "task",
+          taskId: options.knownTaskId,
+          contextId: options.knownContextId,
+          state: "running",
+        };
+      }
+      throw new BridgeError(
+        "TARGET_UNAVAILABLE",
+        `A2A SSE call "${method}" to "${card.rpcUrl}" failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      clearTimeout(budgetTimer);
+      throw new BridgeError(
+        "AUTH_LOGIN_REQUIRED",
+        `A2A endpoint "${card.rpcUrl}" rejected authentication on "${method}" (HTTP ${response.status}).`,
+      );
+    }
+
+    if (response.status === 405 || response.status === 406 || response.status === 501) {
+      clearTimeout(budgetTimer);
+      return { kind: "unsupported" };
+    }
+
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (!contentType.includes("text/event-stream")) {
+      clearTimeout(budgetTimer);
+      let parsed: unknown;
+      try {
+        parsed = await response.json();
+      } catch {
+        if (!response.ok) {
+          throw new BridgeError(
+            "TARGET_UNAVAILABLE",
+            `A2A endpoint "${card.rpcUrl}" failed with HTTP ${response.status} on "${method}".`,
+          );
+        }
+        return { kind: "unsupported" };
+      }
+      const env = asRecord(parsed);
+      const errObj = asRecord(env?.error);
+      if (errObj) {
+        const code = typeof errObj.code === "number" ? errObj.code : undefined;
+        const msg = readString(errObj, "message") ?? JSON.stringify(errObj);
+        if (code === -32601 || /method\s+not\s+found|unsupported/i.test(msg)) {
+          return { kind: "unsupported" };
+        }
+        if (code === -32001 || /not\s*found/i.test(msg)) {
+          return { kind: "not_found" };
+        }
+        throw new BridgeError("TARGET_UNAVAILABLE", `A2A ${method} failed (${code ?? "error"}): ${msg}`);
+      }
+      if (!response.ok) {
+        throw new BridgeError(
+          "TARGET_UNAVAILABLE",
+          `A2A endpoint "${card.rpcUrl}" failed with HTTP ${response.status} on "${method}".`,
+        );
+      }
+      const activatedExtensions = this.extractActivatedExtensions(response, requestedExtensions);
+      const obs = parseSendResult(env?.result);
+      obs.a2aObserved = this.buildA2AObserved(
+        card,
+        "poll",
+        requestedExtensions,
+        activatedExtensions,
+        obs.kind === "task" ? obs.verifiedArtifacts : undefined,
+      );
+      return obs;
+    }
+
+    if (!response.ok || !response.body) {
+      clearTimeout(budgetTimer);
+      throw new BridgeError(
+        "TARGET_UNAVAILABLE",
+        `A2A SSE endpoint "${card.rpcUrl}" failed with HTTP ${response.status} on "${method}".`,
+      );
+    }
+
+    const activatedExtensions = this.extractActivatedExtensions(response, requestedExtensions);
+    let taskId = options.knownTaskId;
+    let contextId = options.knownContextId;
+    let state: A2AObservedTaskState = "running";
+    let statusMessageText: string | undefined;
+    let errorMessage: string | undefined;
+    let immediateMessage: A2ATurnObservation | undefined;
+    const artifactOrder: string[] = [];
+    const artifactChunks = new Map<string, string>();
+    const verifiedArtifacts: A2AVerifiedArtifactRecord[] = [];
+
+    const recordArtifact = (artifact: Record<string, unknown>, append?: boolean) => {
+      const artId = readString(artifact, "artifactId") ?? readString(artifact, "name") ?? `art_${artifactOrder.length}`;
+      const text = extractPartsText(artifact.parts ?? artifact.content);
+      if (text) {
+        if (!artifactChunks.has(artId)) {
+          artifactOrder.push(artId);
+          artifactChunks.set(artId, text);
+        } else {
+          artifactChunks.set(artId, append ? `${artifactChunks.get(artId) ?? ""}${text}` : text);
+        }
+      }
+      for (const va of extractVerifiedArtifactsFromList([artifact])) {
+        verifiedArtifacts.push(va);
+      }
+    };
+
+    const handleFramePayload = (rawData: string): boolean => {
+      const trimmed = rawData.trim();
+      if (!trimmed || trimmed === "[DONE]") return false;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        return false;
+      }
+      const envelope = asRecord(parsed);
+      const errObj = asRecord(envelope?.error);
+      if (errObj) {
+        const code = typeof errObj.code === "number" ? errObj.code : undefined;
+        const msg = readString(errObj, "message") ?? JSON.stringify(errObj);
+        if (code === -32601) {
+          throw new BridgeError("CONTRACT_VIOLATION", `SSE_UNSUPPORTED:${msg}`);
+        }
+        if (code === -32001) {
+          throw new BridgeError("CONTRACT_VIOLATION", `SSE_NOT_FOUND:${msg}`);
+        }
+        throw new BridgeError("TARGET_UNAVAILABLE", `A2A ${method} stream error (${code ?? "error"}): ${msg}`);
+      }
+      const result = asRecord(envelope?.result) ?? envelope;
+      if (!result) return false;
+
+      // 1. Wrapped or direct Message
+      const msgObj =
+        asRecord(result.message) ??
+        (result.kind === "message" || (Array.isArray(result.parts) && !result.status && !result.artifact)
+          ? result
+          : null);
+      if (msgObj) {
+        immediateMessage = {
+          kind: "message",
+          messageId: readString(msgObj, "messageId") ?? readString(msgObj, "message_id") ?? randomUUID(),
+          contextId: readString(msgObj, "contextId") ?? readString(msgObj, "context_id") ?? contextId,
+          replyText: extractMessageText(msgObj),
+        };
+        return true;
+      }
+
+      // 2. Wrapped or direct Task snapshot
+      const taskObj =
+        asRecord(result.task) ??
+        (result.kind === "task" || (readString(result, "id") && asRecord(result.status) && !result.statusUpdate)
+          ? result
+          : null);
+      if (taskObj) {
+        const parsedTask = parseTaskObservation(taskObj);
+        if (parsedTask.kind === "task") {
+          taskId = parsedTask.taskId;
+          contextId = parsedTask.contextId ?? contextId;
+          state = parsedTask.state;
+          if (parsedTask.errorMessage) errorMessage = parsedTask.errorMessage;
+          if (Array.isArray(taskObj.artifacts)) {
+            for (const rawArt of taskObj.artifacts) {
+              const art = asRecord(rawArt);
+              if (art) recordArtifact(art, false);
+            }
+          }
+          if (parsedTask.replyText && artifactOrder.length === 0) {
+            statusMessageText = parsedTask.replyText;
+          }
+          return state !== "running";
+        }
+      }
+
+      // 3. Status update (v1.0 `statusUpdate` or v0.3 `kind: "status-update"`)
+      const statusUpdate =
+        asRecord(result.statusUpdate) ?? (result.kind === "status-update" ? result : null);
+      if (statusUpdate) {
+        taskId = readString(statusUpdate, "taskId") ?? readString(statusUpdate, "task_id") ?? taskId;
+        contextId = readString(statusUpdate, "contextId") ?? readString(statusUpdate, "context_id") ?? contextId;
+        const status = asRecord(statusUpdate.status);
+        if (status) {
+          state = normalizeTaskState(status.state);
+          const msgTxt = extractMessageText(status.message);
+          if (msgTxt) statusMessageText = msgTxt;
+          if (state === "failed" || state === "auth_required") {
+            errorMessage = msgTxt || `Remote A2A task ended in state "${String(status.state ?? state)}".`;
+          }
+        }
+        return statusUpdate.final === true || state !== "running";
+      }
+
+      // 4. Artifact update (v1.0 `artifactUpdate` or v0.3 `kind: "artifact-update"`)
+      const artifactUpdate =
+        asRecord(result.artifactUpdate) ?? (result.kind === "artifact-update" ? result : null);
+      if (artifactUpdate) {
+        taskId = readString(artifactUpdate, "taskId") ?? readString(artifactUpdate, "task_id") ?? taskId;
+        contextId = readString(artifactUpdate, "contextId") ?? readString(artifactUpdate, "context_id") ?? contextId;
+        const artifact = asRecord(artifactUpdate.artifact);
+        if (artifact) {
+          recordArtifact(artifact, artifactUpdate.append === true);
+        }
+      }
+      return false;
+    };
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let terminalReached = false;
+    try {
+      while (!terminalReached) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        for (;;) {
+          const match = /\r?\n\r?\n/.exec(buffer);
+          if (!match) break;
+          const rawEvent = buffer.slice(0, match.index);
+          buffer = buffer.slice(match.index + match[0].length);
+          const dataLines = rawEvent
+            .split(/\r?\n/)
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).trimStart());
+          if (dataLines.length > 0) {
+            if (handleFramePayload(dataLines.join("\n"))) {
+              terminalReached = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!terminalReached && buffer.trim().length > 0) {
+        const dataLines = buffer
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart());
+        if (dataLines.length > 0) {
+          handleFramePayload(dataLines.join("\n"));
+        }
+      }
+    } catch (err) {
+      if (err instanceof BridgeError) {
+        if (err.message.startsWith("SSE_UNSUPPORTED:")) return { kind: "unsupported" };
+        if (err.message.startsWith("SSE_NOT_FOUND:")) return { kind: "not_found" };
+        throw err;
+      }
+      // Abort (waitBudgetMs expiry) or mid-stream network drop after taskId was captured:
+      // return the latest observed taskId so the bridge persists runId and reconnects via SubscribeToTask.
+      if (!taskId && !immediateMessage) {
+        throw new BridgeError(
+          "TARGET_UNAVAILABLE",
+          `A2A SSE stream "${method}" disconnected before receiving task identity: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    } finally {
+      clearTimeout(budgetTimer);
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore cancel errors on already-closed streams
+      }
+    }
+
+    if (immediateMessage) {
+      immediateMessage.a2aObserved = this.buildA2AObserved(
+        card,
+        "sse",
+        requestedExtensions,
+        activatedExtensions,
+      );
+      return immediateMessage;
+    }
+
+    if (!taskId) {
+      throw new BridgeError(
+        "TARGET_UNAVAILABLE",
+        `A2A SSE stream "${method}" closed without returning a taskId or message.`,
+      );
+    }
+
+    const artifactText = artifactOrder.map((id) => artifactChunks.get(id) ?? "").filter(Boolean).join("\n\n").trim();
+    const candidates = [artifactText, statusMessageText ?? ""].filter(Boolean);
+    const withFence = candidates.find((text) => /```handoff-result\s*[\s\S]*?```/i.test(text));
+    const replyText = (withFence ?? candidates.join("\n\n").trim()) || undefined;
+
+    return {
+      kind: "task",
+      taskId,
+      contextId,
+      state,
+      replyText,
+      ...(verifiedArtifacts.length > 0 ? { verifiedArtifacts } : {}),
+      ...(errorMessage ? { errorMessage } : {}),
+      a2aObserved: this.buildA2AObserved(
+        card,
+        "sse",
+        requestedExtensions,
+        activatedExtensions,
+        verifiedArtifacts,
+      ),
+    };
   }
 
   async sendMessage(params: {
@@ -529,38 +1137,8 @@ export class A2AClient {
     handoffId: string;
   }): Promise<A2ATurnObservation> {
     const card = await this.discoverAgentCard();
-    const isV1 = card.protocolVersion === "1.0";
-    const method = isV1 ? "SendMessage" : "message/send";
-    const rpcParams: Record<string, unknown> = isV1
-      ? {
-          message: {
-            messageId: params.messageId,
-            role: "ROLE_USER",
-            parts: [{ text: params.promptText }],
-            ...(params.contextId ? { contextId: params.contextId } : {}),
-          },
-          configuration: {
-            returnImmediately: true,
-          },
-          metadata: {
-            handoffId: params.handoffId,
-          },
-        }
-      : {
-          message: {
-            kind: "message",
-            messageId: params.messageId,
-            role: "user",
-            parts: [{ kind: "text", text: params.promptText }],
-            ...(params.contextId ? { contextId: params.contextId } : {}),
-          },
-          configuration: {
-            blocking: false,
-          },
-          metadata: {
-            handoffId: params.handoffId,
-          },
-        };
+    const method = card.protocolVersion === "1.0" ? "SendMessage" : "message/send";
+    const rpcParams = this.buildSendRpcParams(card, params, false);
 
     const res = await this.rpcCall(card, method, rpcParams);
     if (res.error) {
@@ -569,7 +1147,63 @@ export class A2AClient {
         `A2A ${method} failed (${res.error.code ?? "error"}): ${res.error.message}`,
       );
     }
-    return parseSendResult(res.result);
+    const obs = parseSendResult(res.result);
+    obs.a2aObserved = this.buildA2AObserved(
+      card,
+      "poll",
+      res.requestedExtensions,
+      res.activatedExtensions,
+      obs.kind === "task" ? obs.verifiedArtifacts : undefined,
+    );
+    return obs;
+  }
+
+  async sendMessageStream(params: {
+    messageId: string;
+    promptText: string;
+    contextId?: string;
+    handoffId: string;
+    waitBudgetMs: number;
+  }): Promise<A2AStreamAttemptResult> {
+    const card = await this.discoverAgentCard();
+    const method = card.protocolVersion === "1.0" ? "SendStreamingMessage" : "message/stream";
+    const rpcParams = this.buildSendRpcParams(card, params, true);
+    return await this.consumeSseStream(card, method, rpcParams, {
+      waitBudgetMs: params.waitBudgetMs,
+      knownContextId: params.contextId,
+    });
+  }
+
+  async subscribeToTask(params: {
+    taskId: string;
+    contextId?: string;
+    waitBudgetMs: number;
+  }): Promise<A2AStreamAttemptResult> {
+    const card = await this.discoverAgentCard();
+    const method = card.protocolVersion === "1.0" ? "SubscribeToTask" : "tasks/resubscribe";
+    const obs = await this.consumeSseStream(card, method, { id: params.taskId }, {
+      waitBudgetMs: params.waitBudgetMs,
+      knownTaskId: params.taskId,
+      knownContextId: params.contextId,
+    });
+    // If resubscribe observed terminal completion without replaying earlier artifacts, fetch canonical GetTask once.
+    if (obs.kind === "task" && obs.state === "completed" && !obs.replyText) {
+      const fetched = await this.getTask(params.taskId);
+      if (fetched.kind === "task") {
+        return {
+          ...fetched,
+          a2aObserved: obs.a2aObserved
+            ? {
+                ...obs.a2aObserved,
+                ...(fetched.verifiedArtifacts?.length
+                  ? { verifiedArtifacts: fetched.verifiedArtifacts }
+                  : {}),
+              }
+            : fetched.a2aObserved,
+        };
+      }
+    }
+    return obs;
   }
 
   async getTask(taskId: string): Promise<A2ATurnObservation | { kind: "not_found" }> {
@@ -590,7 +1224,15 @@ export class A2AClient {
     if (!record) {
       throw new BridgeError("TARGET_UNAVAILABLE", `A2A ${method} returned an empty result.`);
     }
-    return parseTaskObservation(record);
+    const obs = parseTaskObservation(record);
+    obs.a2aObserved = this.buildA2AObserved(
+      card,
+      "poll",
+      res.requestedExtensions,
+      res.activatedExtensions,
+      obs.kind === "task" ? obs.verifiedArtifacts : undefined,
+    );
+    return obs;
   }
 
   /** Attempt crash-recovery reconciliation by searching ListTasks for the exact user messageId. */
