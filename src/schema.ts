@@ -242,10 +242,11 @@ export const ClaudeDesignTaskInputSchema = z
   })
   .strict();
 
-export const StartExistingHandoffInputSchema = z
+export const StartExistingHandoffBaseSchema = z
   .object({
     targetId: safeText(1, 64),
     existingSession: ExistingSessionSelectorSchema,
+    profile: z.enum(["general", "design"]).optional(),
     designTask: ClaudeDesignTaskInputSchema.optional(),
     envelope: HandoffEnvelopeV2Schema.optional(),
     files: z.array(DesignFileInputSchema).max(64).optional(),
@@ -255,10 +256,23 @@ export const StartExistingHandoffInputSchema = z
     designCanvas: DesignCanvasInputSchema.optional(),
     waitBudgetMs: WaitBudgetMsSchema.optional(),
   })
-  .strict()
+  .strict();
+
+export const StartExistingHandoffInputSchema = StartExistingHandoffBaseSchema
   .refine((v) => Boolean(v.designTask) !== Boolean(v.envelope), {
     message: "Provide either designTask or envelope (not both).",
-  });
+  })
+  .refine(
+    (v) => {
+      if (v.profile !== "general") return true;
+      const canvas = v.designTask?.designCanvas ?? v.designCanvas;
+      const canvasEnabled = typeof canvas === "boolean" ? canvas : Boolean(canvas && canvas.enabled !== false);
+      return !canvasEnabled;
+    },
+    {
+      message: 'designCanvas requires profile "design" (cannot be enabled with profile "general").',
+    },
+  );
 
 export const StartHandoffInputSchema = z.object({
   targetId: z.string().min(1).max(64),

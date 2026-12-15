@@ -12,7 +12,7 @@ import {
   ReadSessionInputSchema,
   ReconcileHandoffInputSchema,
   RetryVerificationInputSchema,
-  StartExistingHandoffInputSchema,
+  StartExistingHandoffBaseSchema,
   StartHandoffInputSchema,
   VerifyGitInputSchema,
 } from "./schema.js";
@@ -189,21 +189,10 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
   server.registerTool(
     "bridge_handoff_start_existing",
     {
-      title: "Start Design Handoff to Existing Claude Desktop Code Session",
+      title: "Start Handoff to Existing Claude Desktop Code Session",
       description:
-        "Verifies an allowlisted open Claude Desktop Code chat by title/ID and expected workspace immediately before sending a brief and local file paths at most once. Optionally activates the official Claude Design ('Yapılar -> Tasarım', slug bcd2878f-a88d-4094-a616-8e39d8a5fd8a) artifact container inside any Desktop Code tab via designCanvas. Tracks sender acceptance, receiver turn visibility, per-file Read/HTML evidence, Design Canvas activation/publication, concrete design start, turn closure, and delivery/permission diagnostics. Never uses UI focus/keyboard/mouse/clipboard automation or broadens global permissions.",
-      inputSchema: {
-        targetId: z.string().min(1).max(64),
-        existingSession: StartExistingHandoffInputSchema._def.schema.shape.existingSession,
-        designTask: StartExistingHandoffInputSchema._def.schema.shape.designTask,
-        envelope: StartExistingHandoffInputSchema._def.schema.shape.envelope,
-        files: StartExistingHandoffInputSchema._def.schema.shape.files,
-        workspaceRoot: StartExistingHandoffInputSchema._def.schema.shape.workspaceRoot,
-        outputFiles: StartExistingHandoffInputSchema._def.schema.shape.outputFiles,
-        outputDirectories: StartExistingHandoffInputSchema._def.schema.shape.outputDirectories,
-        designCanvas: StartExistingHandoffInputSchema._def.schema.shape.designCanvas,
-        waitBudgetMs: StartExistingHandoffInputSchema._def.schema.shape.waitBudgetMs,
-      },
+        "Verifies an allowlisted open Claude Desktop Code chat by title/ID and expected workspace immediately before sending a task and optional local file paths at most once. Use `envelope` (default `profile: \"general\"`) for general code/research/coordination handoffs that settle on verified turn closure + observed Read/Write facts, or `designTask` / `profile: \"design\"` (with optional `designCanvas` for 'Yapılar -> Tasarım') to apply the Claude Design verifier profile. Never uses UI focus/keyboard/mouse/clipboard automation or broadens global permissions.",
+      inputSchema: StartExistingHandoffBaseSchema.shape,
     },
     async (args) => {
       try {

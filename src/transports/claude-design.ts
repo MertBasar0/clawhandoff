@@ -233,11 +233,14 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
       }
 
       if (obs.state === "completed") {
+        const profile = contract.profile ?? "design";
         const designStarted = obs.observed.milestones.designStarted.observed;
-        const action: OrchestratorAction = designStarted ? "COMPLETE" : "ESCALATE_TO_HUMAN";
-        const reason = designStarted
-          ? obs.reason
-          : `${obs.reason} Design start is not evidenced (missing concrete design decision or first output).`;
+        const action: OrchestratorAction =
+          profile === "general" || designStarted ? "COMPLETE" : "ESCALATE_TO_HUMAN";
+        const reason =
+          profile === "general" || designStarted
+            ? obs.reason
+            : `${obs.reason} Design start is not evidenced (missing concrete design decision or first output).`;
         ctx.store.settleTurn({
           handoffId,
           turnId,

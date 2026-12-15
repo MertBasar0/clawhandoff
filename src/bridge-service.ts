@@ -15,6 +15,7 @@ import {
 import type {
   ClaudeDesignCanvasInput,
   ClaudeDesignContract,
+  ClaudeDesktopSessionProfile,
   ClaudeDesktopTargetConfig,
   ClaudeSessionSummary,
   ExistingSessionSelector,
@@ -62,6 +63,7 @@ interface IncomingDesignRequestSpec {
   targetFp: string;
   selector: ExistingSessionSelector;
   requestId: string;
+  profile: ClaudeDesktopSessionProfile;
   taskTitle?: string;
   brief: string;
   rawFiles: ReadonlyArray<string | { path: string; kind?: "brief" | "html" | "image" | "file"; label?: string }>;
@@ -538,6 +540,12 @@ export class BridgeService {
         `requestId "${existing.requestId}" is already bound to workspaceRoot "${bound.workspaceRoot}", not "${incoming.requestedWorkspaceRoot}".`,
       );
     }
+    if ((bound.profile ?? "design") !== incoming.profile) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `requestId "${existing.requestId}" already exists with profile "${bound.profile ?? "design"}", not "${incoming.profile}".`,
+      );
+    }
     if ((incoming.taskTitle ?? "") !== (bound.taskTitle ?? "")) {
       throw new BridgeError(
         "INVALID_CONTRACT_CONFLICT",
@@ -631,6 +639,12 @@ export class BridgeService {
       throw new BridgeError(
         "INVALID_CONTRACT_CONFLICT",
         `Concurrent call with requestId "${incoming.requestId}" specifies a different workspaceRoot.`,
+      );
+    }
+    if (first.profile !== incoming.profile) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Concurrent call with requestId "${incoming.requestId}" specifies a different desktop session profile.`,
       );
     }
     if ((first.taskTitle ?? "") !== (incoming.taskTitle ?? "")) {
@@ -761,6 +775,12 @@ export class BridgeService {
       ? (params.designTask.outputDirectories ?? [])
       : (params.outputDirectories ?? []);
     const rawDesignCanvas = params.designTask?.designCanvas ?? params.designCanvas;
+    const canvasRequested =
+      typeof rawDesignCanvas === "boolean"
+        ? rawDesignCanvas
+        : Boolean(rawDesignCanvas && rawDesignCanvas.enabled !== false);
+    const profile: ClaudeDesktopSessionProfile =
+      params.profile ?? (params.designTask || canvasRequested ? "design" : "general");
     const taskTitle = params.designTask ? params.designTask.title : params.envelope?.title;
     const targetFp = targetFingerprint(target);
 
@@ -769,6 +789,7 @@ export class BridgeService {
       targetFp,
       selector: params.existingSession,
       requestId,
+      profile,
       ...(taskTitle !== undefined ? { taskTitle } : {}),
       brief,
       rawFiles,
@@ -829,6 +850,7 @@ export class BridgeService {
     const {
       targetFp,
       requestId,
+      profile,
       brief,
       rawFiles,
       requestedWorkspaceRoot,
@@ -877,6 +899,7 @@ export class BridgeService {
     const designContract: ClaudeDesignContract = {
       kind: "claude_design",
       contractVersion: 2,
+      profile,
       desktopSessionId: summary.sessionId,
       cliSessionId: summary.cliSessionId,
       chatTitle: summary.title,
@@ -951,6 +974,7 @@ export class BridgeService {
     const promptText = compileClaudeDesignPrompt({
       handoffId,
       requestId,
+      profile,
       brief,
       workspaceRoot,
       files: normalizedFiles,

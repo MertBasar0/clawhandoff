@@ -28,6 +28,10 @@ The table describes the versions of OpenClaw and Codex evaluated when this RFC w
 
 The design distinguishes instructions given to an agent, restrictions the bridge can enforce, violations it can detect, and actions it can recover after interruption.
 
+### 3.0 Core responsibility boundary (observable facts vs. domain judgment)
+
+The bridge core owns **observable communication and execution facts**: exact target/session identity binding, write-ahead idempotency across crashes/restarts, verified turn closure, observable tool/file/Git events, and structured operator diagnostics when a handoff is refused or blocked. Domain-specific quality or intent judgments (such as whether natural-language prose constitutes a concrete UI design decision or whether a project-specific test suite meets domain thresholds) stay outside the core transport layer — owned either by the calling orchestrator or by an explicitly selected `ArtifactVerifier` profile (such as `profile: "design"` for Claude Design tasks, distinct from `profile: "general"` for ordinary existing-session handoffs).
+
 ### 3.1 Publishing authority and the single publisher
 
 A publish request in a model-generated envelope does not grant permission. The local orchestrator checks the user's authorization, the target's permissions, and the task scope. The bridge rejects contradictory contract fields. Rules that depend on the remote agent's cooperation are advisory instructions. The bridge cannot authorize or intercept every tool call on the target.

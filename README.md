@@ -14,6 +14,20 @@
 | **Peer-to-peer remote delegation** | Agent Card discovery, long-running remote tasks across hosts/languages | **`A2A`** (consumed by `clawhandoff` `"a2a"` transport) |
 | **Local ACP harness runtime (South)** | Spawning & managing local ACP coding-agent subprocesses, persistent queue owners, and shared journals | **`acpx`** (optional dynamic `"acpx"` transport) or built-in zero-dep `"acp"` transport |
 
+### Core Responsibility Boundary (Facts vs. Domain Judgment)
+
+`clawhandoff` stays strictly domain-agnostic in its core transport and ledger layer:
+
+| Question | Owner |
+| --- | --- |
+| Did the exact request reach the intended target or existing chat? | **`clawhandoff` core** (target binding, delivery receipt, session/turn identity) |
+| Did crash/restart recovery prevent duplicate dispatch? | **`clawhandoff` core** (write-ahead SQLite idempotency + attach reconciliation) |
+| Did the remote turn close, what is the raw reply, and what observable tool/file/Git events occurred? | **`clawhandoff` core** (observed turn closure, Read/Write evidence, checkout-free Git SHA/tree checks) |
+| If blocked or waiting, why and what operator action is needed? | **`clawhandoff` core** (structured pre-send refusal / permission / auth / transport diagnosis) |
+| Is the output *good enough* for a specific domain (e.g., "did design start?", "did project-specific tests pass?")? | **Calling orchestrator or optional `ArtifactVerifier` profile** (e.g., `profile: "design"` in `src/verifiers/claude-design.ts`) |
+
+For existing **Claude Desktop Code** sessions (`bridge_handoff_start_existing`), pass `envelope` (default `profile: "general"`) for ordinary code/research/coordination tasks that settle strictly on verified turn closure and observed file/tool facts, or pass `designTask` / `profile: "design"` (with optional `designCanvas`) when you explicitly want the Claude Design verifier profile.
+
 ## Install from ClawHub (OpenClaw)
 
 Install the MCP bridge plugin, standalone skill, or the **Handoff Coordinator** agent template directly from ClawHub:

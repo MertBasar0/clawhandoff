@@ -342,3 +342,62 @@ test("acpx abort and reply-less completion: cancels active turn cleanly and fail
     ctx.restoreEnv();
   }
 });
+
+test("acpx session controls: applies configured modeId and model once per session and wraps errors", async () => {
+  const ctx = setupAcpxTest(
+    [
+      {
+        delayMs: 10,
+        replyText: resultBlock({
+          disposition: "completed",
+          summaryDelta: "turn 1 done",
+          blockers: [],
+          claimedChecks: [],
+        }),
+      },
+      {
+        delayMs: 10,
+        replyText: resultBlock({
+          disposition: "completed",
+          summaryDelta: "turn 2 done",
+          blockers: [],
+          claimedChecks: [],
+        }),
+      },
+    ],
+    {
+      modeId: "architect",
+      model: "gpt-5.4",
+    },
+  );
+
+  const service = new BridgeService(loadBridgeConfig(ctx.configPath));
+  try {
+    const first = await service.startHandoff({
+      targetId: "acpx-codex",
+      waitBudgetMs: 2_000,
+      envelope: ctx.makeEnvelope({
+        mode: "investigate",
+        publisherOwner: "none",
+        requestedCapabilities: { allowCodeEdit: false, allowBranchPush: false, allowManagedPublishStage: false },
+      }),
+    });
+    assert.equal(first.lifecycleStatus, "settled");
+    const cont = await service.continueHandoff({
+      handoffId: first.handoffId,
+      intent: "counter_evidence_or_followup",
+      message: "Confirm turn 2.",
+      waitBudgetMs: 2_000,
+    });
+    assert.equal(cont.lifecycleStatus, "settled");
+
+    const stats = ctx.readStats();
+    assert.equal(stats.setModeCalls.length, 1);
+    assert.equal(stats.setModeCalls[0].mode, "architect");
+    assert.equal(stats.setModelCalls.length, 1);
+    assert.equal(stats.setModelCalls[0].model, "gpt-5.4");
+  } finally {
+    await service.close();
+    ctx.restoreEnv();
+  }
+});

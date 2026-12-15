@@ -40,6 +40,8 @@ function getStore() {
         watchSessionCalls: 0,
         cancelCalls: 0,
         shutdownCalls: 0,
+        setModeCalls: [],
+        setModelCalls: [],
         registryOverrides: [],
         seenCwds: [],
       },
@@ -337,6 +339,24 @@ export function createSharedAcpRuntime(options) {
           }
         },
       };
+    },
+
+    async setMode(input) {
+      assertOpen();
+      if (store.script.failSetMode) {
+        throw new Error(String(store.script.failSetMode));
+      }
+      store.stats.setModeCalls.push({ sessionKey: input.handle.sessionKey, mode: input.mode });
+      flushStats(store);
+    },
+
+    async setModel(input) {
+      assertOpen();
+      if (store.script.failSetModel) {
+        throw new Error(String(store.script.failSetModel));
+      }
+      store.stats.setModelCalls.push({ sessionKey: input.handle.sessionKey, model: input.model });
+      flushStats(store);
     },
 
     async cancel(input) {

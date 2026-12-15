@@ -2355,6 +2355,7 @@ export async function sendClaudeDesignTask(
 export function compileClaudeDesignPrompt(params: {
   handoffId: string;
   requestId: string;
+  profile?: "general" | "design";
   brief: string;
   workspaceRoot: string;
   files: NormalizedDesignFile[];
@@ -2363,6 +2364,7 @@ export function compileClaudeDesignPrompt(params: {
   outputDirectories?: NormalizedDesignOutputTarget[];
   designCanvas?: NormalizedDesignCanvasConfig;
 }): string {
+  const profile = params.profile ?? "design";
   const fileLines = params.files.map((f, idx) => {
     const kindLabel =
       f.kind === "html"
@@ -2375,6 +2377,43 @@ export function compileClaudeDesignPrompt(params: {
     const labelSuffix = f.label ? ` — ${f.label}` : "";
     return `${idx + 1}. [${kindLabel}] ${f.canonicalPath}${labelSuffix}`;
   });
+
+  if (profile === "general") {
+    const sections = [
+      `Existing Session Handoff (handoffId: ${params.handoffId}, requestId: ${params.requestId})`,
+      `Workspace Root: ${params.workspaceRoot}`,
+      "",
+      "Task:",
+      params.brief.trim(),
+    ];
+    if (fileLines.length > 0) {
+      sections.push(
+        "",
+        "Local Files to Inspect (open each path directly with Read; no binary upload is attached):",
+        ...fileLines,
+      );
+    }
+    if (
+      (params.outputFiles && params.outputFiles.length > 0) ||
+      (params.outputDirectories && params.outputDirectories.length > 0)
+    ) {
+      sections.push("", "Designated Output Targets:");
+      for (const file of params.outputFiles ?? []) {
+        sections.push(`- [output-file] ${file.canonicalPath}`);
+      }
+      for (const dir of params.outputDirectories ?? []) {
+        sections.push(`- [output-dir] ${dir.canonicalPath}`);
+      }
+    }
+    if (params.acceptanceCriteria && params.acceptanceCriteria.length > 0) {
+      sections.push(
+        "",
+        "Acceptance Criteria:",
+        ...params.acceptanceCriteria.map((c) => `- ${c}`),
+      );
+    }
+    return sections.join("\n");
+  }
 
   const sections = [
     `Design Handoff Task (handoffId: ${params.handoffId}, requestId: ${params.requestId})`,

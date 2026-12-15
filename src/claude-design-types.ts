@@ -1,6 +1,7 @@
 import type { ClaudeSenderStop } from "./claude-sender-stop.js";
 
 export type DesignFileKind = "brief" | "html" | "image" | "file";
+export type ClaudeDesktopSessionProfile = "general" | "design";
 
 /** Official Claude Desktop "Yapılar -> Tasarım" (Artifacts -> Design) template type slug. */
 export const CLAUDE_DESIGN_ARTIFACT_TYPE_SLUG = "bcd2878f-a88d-4094-a616-8e39d8a5fd8a";
@@ -96,6 +97,12 @@ export interface ClaudeDesignContract {
   kind: "claude_design";
   /** Contract schema version for strict idempotency comparison (v2 persists all prompt-shaping fields). */
   contractVersion?: 2;
+  /**
+   * Session handoff profile:
+   * - `"general"`: domain-agnostic existing Claude Desktop Code handoff (settles COMPLETE on verified turn closure + observed file/tool facts without design-intent regex gating).
+   * - `"design"`: design-handoff verifier profile requiring concrete design decision, Design Canvas output, or designated design artifact output (`designStarted`). Defaults to `"design"` for legacy persisted contracts.
+   */
+  profile?: ClaudeDesktopSessionProfile;
   desktopSessionId: string;
   cliSessionId: string;
   chatTitle: string;

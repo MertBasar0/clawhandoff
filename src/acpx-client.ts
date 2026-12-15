@@ -72,6 +72,7 @@ export class AcpxSessionClient {
   private runtime?: AcpxSharedRuntime;
   private registry?: AcpxAgentRegistry;
   private readonly handles = new Map<string, AcpxRuntimeHandle>();
+  private readonly configuredSessions = new Set<string>();
   private readonly runs = new Map<string, ActiveAcpxRun>();
 
   constructor(target: AcpxTargetConfig, loader: AcpxModuleLoader = loadAcpxRuntimeModule) {
@@ -178,6 +179,15 @@ export class AcpxSessionClient {
         ...(params.resumeSessionId ? { resumeSessionId: params.resumeSessionId } : {}),
       });
       this.handles.set(params.sessionKey, handle);
+      if (!this.configuredSessions.has(params.sessionKey)) {
+        if (this.target.modeId && runtime.setMode) {
+          await runtime.setMode({ handle, mode: this.target.modeId });
+        }
+        if (this.target.model && runtime.setModel) {
+          await runtime.setModel({ handle, model: this.target.model });
+        }
+        this.configuredSessions.add(params.sessionKey);
+      }
       return handle;
     } catch (err) {
       throw this.wrapRuntimeError("ensureSession", err);
@@ -292,14 +302,6 @@ export class AcpxSessionClient {
     } catch (err) {
       this.runs.delete(params.runId);
       throw this.wrapRuntimeError("startTurn.promptStarted", err);
-    }
-
-    // Best-effort post-admission controls: never block recordDispatched after promptStarted.
-    if (this.target.model && runtime.setModel) {
-      void runtime.setModel({ handle: params.handle, model: this.target.model }).catch(() => {});
-    }
-    if (this.target.modeId && runtime.setMode) {
-      void runtime.setMode({ handle: params.handle, mode: this.target.modeId }).catch(() => {});
     }
   }
 

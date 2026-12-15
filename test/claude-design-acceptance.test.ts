@@ -2148,3 +2148,133 @@ test("Design Canvas (Yapılar -> Tasarım) end-to-end: activates bcd2878f contai
     lab.cleanup();
   }
 });
+
+test("claude desktop general profile settles COMPLETE on verified turn closure without design-intent gating", async () => {
+  const lab = createDesignLab();
+  try {
+    const notesFile = join(lab.workspaceA, "architecture.md");
+    writeFileSync(notesFile, "# Architecture notes\n", "utf8");
+    const svc = new BridgeService(lab.config);
+    try {
+      // Rejects contradictory general profile + designCanvas
+      await assert.rejects(
+        svc.startExistingHandoff({
+          targetId: "claude-design",
+          existingSession: { title: lab.chatA.title },
+          profile: "general",
+          designCanvas: true,
+          envelope: {
+            schemaVersion: "0.2",
+            requestId: "req-general-bad-canvas",
+            workspaceId: lab.workspaceA,
+            title: "Invalid general canvas combo",
+            outcome: "Should reject designCanvas under general profile.",
+            mode: "investigate",
+            publisherOwner: "none",
+            gitContext: { repoId: "example/repo", pinnedBaseCommitSha: "0".repeat(40) },
+            requestedCapabilities: {
+              allowCodeEdit: false,
+              allowBranchPush: false,
+              allowManagedPublishStage: false,
+            },
+            advisoryInstructions: [],
+            priorEvidence: [],
+            acceptanceCriteria: [],
+          },
+          waitBudgetMs: 0,
+        }),
+        /designCanvas requires profile "design"/i,
+      );
+
+      // Standard envelope without designTask/designCanvas defaults to profile="general"
+      const started = await svc.startExistingHandoff({
+        targetId: "claude-design",
+        existingSession: { title: lab.chatA.title },
+        envelope: {
+          schemaVersion: "0.2",
+          requestId: "req-general-1",
+          workspaceId: lab.workspaceA,
+          title: "Summarize startup timing",
+          outcome: "Read architecture.md and report the two slowest startup stages.",
+          mode: "investigate",
+          publisherOwner: "none",
+          gitContext: { repoId: "example/repo", pinnedBaseCommitSha: "0".repeat(40) },
+          requestedCapabilities: {
+            allowCodeEdit: false,
+            allowBranchPush: false,
+            allowManagedPublishStage: false,
+          },
+          advisoryInstructions: [],
+          priorEvidence: [],
+          acceptanceCriteria: ["Cite the file read."],
+        },
+        files: [notesFile],
+        waitBudgetMs: 0,
+      });
+
+      const send = lab.readFakeState().sends[0]!;
+      assert.match(send.body, /Existing Session Handoff/);
+      assert.doesNotMatch(send.body, /Design Handoff Task|design-decision|Design Artifact Container/);
+
+      // Conflicting profile on same requestId is rejected
+      await assert.rejects(
+        svc.startExistingHandoff({
+          targetId: "claude-design",
+          existingSession: { title: lab.chatA.title },
+          profile: "design",
+          envelope: {
+            schemaVersion: "0.2",
+            requestId: "req-general-1",
+            workspaceId: lab.workspaceA,
+            title: "Summarize startup timing",
+            outcome: "Read architecture.md and report the two slowest startup stages.",
+            mode: "investigate",
+            publisherOwner: "none",
+            gitContext: { repoId: "example/repo", pinnedBaseCommitSha: "0".repeat(40) },
+            requestedCapabilities: {
+              allowCodeEdit: false,
+              allowBranchPush: false,
+              allowManagedPublishStage: false,
+            },
+            advisoryInstructions: [],
+            priorEvidence: [],
+            acceptanceCriteria: ["Cite the file read."],
+          },
+          files: [notesFile],
+          waitBudgetMs: 0,
+        }),
+        /profile "general", not "design"/i,
+      );
+
+      const { turnId, inputUuid } = lab.appendPeerTurnStart(lab.chatA, send.msgId, send.body);
+      const readStep = lab.appendTool(
+        lab.chatA,
+        inputUuid,
+        turnId,
+        "Read",
+        { file_path: notesFile },
+        { resultContent: "# Architecture notes\n" },
+      );
+      // Reply contains zero UI/layout decision vocabulary — general profile still settles COMPLETE
+      lab.appendAssistantClose(
+        lab.chatA,
+        readStep.resultUuid,
+        turnId,
+        "I read architecture.md. The two slowest stages are config bootstrap and plugin preloading.",
+        true,
+      );
+
+      const settled = await svc.attachHandoff({ handoffId: started.handoffId, waitBudgetMs: 0 });
+      assert.equal(settled.lifecycleStatus, "settled");
+      assert.equal(settled.orchestratorDirective.action, "COMPLETE");
+      assert.equal(settled.observed.claudeDesign?.milestones.filesOpened.verifiedCount, 1);
+      assert.equal(settled.observed.claudeDesign?.milestones.designStarted.observed, false);
+      assert.match(settled.rawReplyText ?? "", /config bootstrap/);
+      assert.equal(lab.readFakeState().sends.length, 1);
+    } finally {
+      await svc.close();
+    }
+  } finally {
+    lab.cleanup();
+  }
+});
