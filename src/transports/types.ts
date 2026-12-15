@@ -7,12 +7,29 @@ import type {
   BridgeTargetConfig,
   DeliveryDiagnosis,
   HandoffResultEnvelopeV2,
+  ObservedResult,
   OrchestratorAction,
   PreflightResult,
   SessionRecord,
   TargetTransport,
   TurnRecord,
 } from "../types.js";
+
+export function buildUncertainObserved(
+  ctx: TransportHostContext,
+  handoffId: string,
+  errorText: string,
+  deliveryDiagnosis: DeliveryDiagnosis,
+): ObservedResult {
+  const pubLedger = ctx.store.getPublicationLedger(handoffId);
+  return {
+    reachableRefVerified: false,
+    reconciledPrState: pubLedger.prState,
+    reconciledPrUrl: pubLedger.prUrl,
+    verificationNotes: [errorText],
+    deliveryDiagnosis,
+  };
+}
 
 export interface DirectiveOverride {
   action: OrchestratorAction;

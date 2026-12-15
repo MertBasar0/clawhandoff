@@ -8,11 +8,12 @@ import {
   type ClaudeDesignObservationResult,
   type ClaudeDesignSendRequest,
 } from "../claude-design-session.js";
-import type { ClaudeDesktopTargetConfig } from "../claude-design-types.js";
+import type { ClaudeDeliveryDiagnosis, ClaudeDesktopTargetConfig } from "../claude-design-types.js";
 import { targetFingerprint } from "../target-identity.js";
 import { ClaudeDesignArtifactVerifier } from "../verifiers/index.js";
 import {
   BridgeError,
+  type DeliveryDiagnosis,
   type HandoffResultEnvelopeV2,
   type ObservedResult,
   type OrchestratorAction,
@@ -21,6 +22,73 @@ import {
   type TurnRecord,
 } from "../types.js";
 import type { TransportAdapter, TransportHostContext } from "./types.js";
+
+function projectClaudeDeliveryDiagnosis(diag: ClaudeDeliveryDiagnosis): DeliveryDiagnosis | undefined {
+  if (diag.category === "completed") return undefined;
+  const confirmedUnsent = diag.deliveryOutcome.status === "confirmed_unsent";
+  const visible = diag.deliveryOutcome.status === "visible_in_receiver";
+  let phase: DeliveryDiagnosis["phase"] = "in_flight";
+  let sent: DeliveryDiagnosis["sent"] = "unknown";
+  let category: DeliveryDiagnosis["category"] = "provider_error";
+  let retrySafe = false;
+
+  switch (diag.category) {
+    case "local_pre_send_refusal":
+      phase = "pre_send";
+      sent = "no";
+      category = "contract";
+      retrySafe = true;
+      break;
+    case "observed_permission_refuse":
+    case "observed_permission_hold":
+    case "observed_permission_mismatch":
+      phase = confirmedUnsent ? "pre_send" : "post_send";
+      sent = confirmedUnsent ? "no" : "yes";
+      category = "permission";
+      retrySafe = confirmedUnsent;
+      break;
+    case "provider_explicit_rejection":
+      phase = confirmedUnsent ? "pre_send" : "in_flight";
+      sent = confirmedUnsent ? "no" : "unknown";
+      category = "provider_error";
+      retrySafe = false;
+      break;
+    case "sender_transport_error":
+      phase = "in_flight";
+      sent = "unknown";
+      category = "network";
+      retrySafe = false;
+      break;
+    case "provider_reported_timeout":
+      phase = "in_flight";
+      sent = "unknown";
+      category = "timeout";
+      retrySafe = false;
+      break;
+    case "awaiting_receiver_delivery":
+    case "receiver_turn_in_progress":
+      phase = visible ? "post_send" : "in_flight";
+      sent = "yes";
+      category = "provider_busy";
+      retrySafe = false;
+      break;
+    case "delivery_outcome_unknown":
+      phase = "in_flight";
+      sent = "unknown";
+      category = "provider_error";
+      retrySafe = false;
+      break;
+  }
+
+  return {
+    phase,
+    sent,
+    category,
+    retrySafe,
+    summary: diag.summary,
+    ...(diag.operatorAction ? { remediation: diag.operatorAction } : {}),
+  };
+}
 
 export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDesktopTargetConfig> {
   readonly transport = "desktop" as const;
@@ -184,6 +252,7 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
             reason: message,
             configPath: ctx.config.configFilePath,
           });
+          const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(refusal.diagnosis);
           ctx.store.settleTurn({
             handoffId,
             turnId,
@@ -194,6 +263,7 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
               reconciledPrState: "none",
               verificationNotes: [message],
               claudeDesign: refusal,
+              ...(deliveryDiagnosis ? { deliveryDiagnosis } : {}),
             },
             directive: {
               action: "ESCALATE_TO_HUMAN",
@@ -268,6 +338,7 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
       }
 
       if (obs.state === "refused" || obs.state === "failed") {
+        const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(obs.observed.diagnosis);
         ctx.store.settleTurn({
           handoffId,
           turnId,
@@ -278,6 +349,7 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
             reconciledPrState: "none",
             verificationNotes: [obs.reason],
             claudeDesign: obs.observed,
+            ...(deliveryDiagnosis ? { deliveryDiagnosis } : {}),
           },
           directive: {
             action: "ESCALATE_TO_HUMAN",
@@ -296,11 +368,13 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
       }
 
       if (obs.state === "uncertain") {
+        const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(obs.observed.diagnosis);
         const observedPayload: ObservedResult = {
           reachableRefVerified: false,
           reconciledPrState: "none",
           verificationNotes: [obs.reason],
           claudeDesign: obs.observed,
+          ...(deliveryDiagnosis ? { deliveryDiagnosis } : {}),
         };
         const directive = {
           action: "POLL_ATTACH" as const,
@@ -325,11 +399,13 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
           observerWaitExpired: true,
           configPath: ctx.config.configFilePath,
         });
+        const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(finalObs.observed.diagnosis);
         const observedPayload: ObservedResult = {
           reachableRefVerified: false,
           reconciledPrState: "none",
           verificationNotes: [finalObs.reason],
           claudeDesign: finalObs.observed,
+          ...(deliveryDiagnosis ? { deliveryDiagnosis } : {}),
         };
         const directive = {
           action: "POLL_ATTACH" as const,

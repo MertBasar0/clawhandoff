@@ -1,7 +1,7 @@
 {
   "id": "clawhandoff",
   "name": "ClawHandoff",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Universal local-first MCP bridge for verified multi-agent handoffs across OpenClaw (Gateway & Browser), Agent2Agent (A2A), Codex app-server, ACP, optional acpx shared runtime, and Claude Desktop Code/Design with SQLite crash recovery and checkout-free Git/PR gating.",
   "categories": [
     "agent-runtimes"

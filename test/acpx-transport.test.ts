@@ -337,6 +337,10 @@ test("acpx abort and reply-less completion: cancels active turn cleanly and fail
     });
     assert.equal(empty.lifecycleStatus, "failed");
     assert.equal(empty.dispatchState, "failed");
+    assert.equal(empty.observed.deliveryDiagnosis?.phase, "post_send");
+    assert.equal(empty.observed.deliveryDiagnosis?.sent, "yes");
+    assert.equal(empty.observed.deliveryDiagnosis?.category, "provider_error");
+    assert.equal(empty.observed.deliveryDiagnosis?.retrySafe, false);
   } finally {
     await service.close();
     ctx.restoreEnv();

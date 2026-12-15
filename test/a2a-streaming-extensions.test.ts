@@ -466,6 +466,13 @@ test("A2A extensions fail-closed: rejects missing server-required extension, una
         () => svc2.startHandoff({ targetId: "strict-2", waitBudgetMs: 1_000, envelope: env2.makeEnvelope() }),
         /did not activate required extension/i,
       );
+      const strictHandoff = svc2.listHandoffs({ targetId: "strict-2" }).handoffs[0];
+      assert.ok(strictHandoff);
+      const inspected = svc2.inspectHandoff({ handoffId: strictHandoff.handoffId });
+      assert.equal(inspected.observed.deliveryDiagnosis?.phase, "pre_send");
+      assert.equal(inspected.observed.deliveryDiagnosis?.sent, "no");
+      assert.equal(inspected.observed.deliveryDiagnosis?.category, "contract");
+      assert.equal(inspected.observed.deliveryDiagnosis?.retrySafe, false);
     } finally {
       await svc2.close();
       env2.cleanup();

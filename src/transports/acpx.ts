@@ -8,7 +8,7 @@ import {
   type SessionRecord,
   type TurnRecord,
 } from "../types.js";
-import type { TransportAdapter, TransportHostContext } from "./types.js";
+import { buildUncertainObserved, type TransportAdapter, type TransportHostContext } from "./types.js";
 
 export class AcpxTransportAdapter implements TransportAdapter<AcpxTargetConfig> {
   readonly transport = "acpx" as const;
@@ -105,11 +105,21 @@ export class AcpxTransportAdapter implements TransportAdapter<AcpxTargetConfig> 
 
     if (!turn.runId) {
       if (turn.dispatchState !== "prepared") {
+        const errorText =
+          "acpx turn was interrupted before dispatch completion; refusing automatic replay to prevent duplicate execution.";
         ctx.store.markTurnUncertain({
           handoffId: session.handoffId,
           turnId: turn.turnId,
-          errorText:
-            "acpx turn was interrupted before dispatch completion; refusing automatic replay to prevent duplicate execution.",
+          errorText,
+          observed: buildUncertainObserved(ctx, session.handoffId, errorText, {
+            phase: "in_flight",
+            sent: "unknown",
+            category: "provider_error",
+            retrySafe: false,
+            summary: errorText,
+            remediation:
+              "Inspect the acpx session journal and local repository state, then call bridge_handoff_reconcile if safe.",
+          }),
           now: new Date().toISOString(),
         });
         return ctx.buildRunningOrUncertainResult(
@@ -176,6 +186,17 @@ export class AcpxTransportAdapter implements TransportAdapter<AcpxTargetConfig> 
           session: activeSession,
           turn: activeTurn,
           runFailedError: obs.errorMessage,
+          deliveryDiagnosis: {
+            phase: "post_send",
+            sent: "yes",
+            category: /auth|login|credential|unauthorized/i.test(obs.errorMessage)
+              ? "auth"
+              : /timed? ?out/i.test(obs.errorMessage)
+                ? "timeout"
+                : "provider_error",
+            retrySafe: false,
+            summary: obs.errorMessage,
+          },
         });
       }
       if (obs.state === "cancelled") {
@@ -192,11 +213,21 @@ export class AcpxTransportAdapter implements TransportAdapter<AcpxTargetConfig> 
         );
       }
       if (obs.state === "not_found") {
+        const errorText =
+          "acpx shared session journal has no active or completed record for this turn; inspect local repository state before continuing.";
         ctx.store.markTurnUncertain({
           handoffId: activeSession.handoffId,
           turnId: activeTurn.turnId,
-          errorText:
-            "acpx shared session journal has no active or completed record for this turn; inspect local repository state before continuing.",
+          errorText,
+          observed: buildUncertainObserved(ctx, activeSession.handoffId, errorText, {
+            phase: "in_flight",
+            sent: "unknown",
+            category: "provider_error",
+            retrySafe: false,
+            summary: errorText,
+            remediation:
+              "Inspect local repository state and acpx session journal, then call bridge_handoff_reconcile if safe.",
+          }),
           now: new Date().toISOString(),
         });
         return ctx.buildRunningOrUncertainResult(

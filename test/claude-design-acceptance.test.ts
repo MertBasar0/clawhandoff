@@ -858,6 +858,10 @@ test("Scenario 5: Design start stays empty on ack/pre-existing output, flips on 
       const mid1 = await svc.attachHandoff({ handoffId: started.handoffId, waitBudgetMs: 0 });
       assert.equal(mid1.lifecycleStatus, "running");
       assert.equal(mid1.observed.claudeDesign?.milestones.requestVisibleInReceiver.observed, true);
+      assert.equal(mid1.observed.deliveryDiagnosis?.phase, "post_send");
+      assert.equal(mid1.observed.deliveryDiagnosis?.sent, "yes");
+      assert.equal(mid1.observed.deliveryDiagnosis?.category, "provider_busy");
+      assert.equal(mid1.observed.deliveryDiagnosis?.retrySafe, false);
       assert.equal(mid1.observed.claudeDesign?.milestones.designStarted.observed, false);
       assert.equal(mid1.observed.claudeDesign?.milestones.turnClosed.observed, false);
 

@@ -4,12 +4,13 @@ import { normalizeA2ABaseUrl } from "../config.js";
 import {
   BridgeError,
   type A2ATargetConfig,
+  type DeliveryDiagnosis,
   type HandoffResultEnvelopeV2,
   type PreflightResult,
   type SessionRecord,
   type TurnRecord,
 } from "../types.js";
-import type { TransportAdapter, TransportHostContext } from "./types.js";
+import { buildUncertainObserved, type TransportAdapter, type TransportHostContext } from "./types.js";
 
 export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
   readonly transport = "a2a" as const;
@@ -112,11 +113,21 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
           if (err instanceof BridgeError && err.code === "AUTH_LOGIN_REQUIRED") throw err;
         }
         if (!initialObs || initialObs.kind !== "task") {
+          const errorText =
+            "Cannot confirm A2A submission receipt after interrupted dispatch. Inspect the remote A2A agent before continuing.";
           ctx.store.markTurnUncertain({
             handoffId: session.handoffId,
             turnId: turn.turnId,
-            errorText:
-              "Cannot confirm A2A submission receipt after interrupted dispatch. Inspect the remote A2A agent before continuing.",
+            errorText,
+            observed: buildUncertainObserved(ctx, session.handoffId, errorText, {
+              phase: "in_flight",
+              sent: "unknown",
+              category: "network",
+              retrySafe: false,
+              summary: errorText,
+              remediation:
+                "Inspect the remote A2A agent before continuing, then call bridge_handoff_reconcile if no duplicate task exists.",
+            }),
             now: new Date().toISOString(),
           });
           return ctx.buildRunningOrUncertainResult(
@@ -174,10 +185,38 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
           }
         } catch (err) {
           if (!(err instanceof BridgeError)) throw err;
+          const diagnosis: DeliveryDiagnosis =
+            err.code === "AUTH_LOGIN_REQUIRED"
+              ? {
+                  phase: "in_flight",
+                  sent: "no",
+                  category: "auth",
+                  retrySafe: false,
+                  summary: err.message,
+                  ...(err.remediation ? { remediation: err.remediation } : {}),
+                }
+              : err.code === "CONTRACT_VIOLATION"
+                ? {
+                    phase: "pre_send",
+                    sent: "no",
+                    category: "contract",
+                    retrySafe: false,
+                    summary: err.message,
+                    ...(err.remediation ? { remediation: err.remediation } : {}),
+                  }
+                : {
+                    phase: "in_flight",
+                    sent: "unknown",
+                    category: /timed? ?out/i.test(err.message) ? "timeout" : "network",
+                    retrySafe: false,
+                    summary: err.message,
+                    ...(err.remediation ? { remediation: err.remediation } : {}),
+                  };
           ctx.store.markTurnUncertain({
             handoffId: session.handoffId,
             turnId: turn.turnId,
             errorText: err.message,
+            observed: buildUncertainObserved(ctx, session.handoffId, err.message, diagnosis),
             now: new Date().toISOString(),
           });
           if (err.code === "AUTH_LOGIN_REQUIRED" || err.code === "CONTRACT_VIOLATION") throw err;
@@ -250,10 +289,19 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
       }
 
       if (obs.kind === "not_found") {
+        const errorText = `Remote A2A agent has no task record for "${activeTurn.runId}".`;
         ctx.store.markTurnUncertain({
           handoffId: activeSession.handoffId,
           turnId: activeTurn.turnId,
-          errorText: `Remote A2A agent has no task record for "${activeTurn.runId}".`,
+          errorText,
+          observed: buildUncertainObserved(ctx, activeSession.handoffId, errorText, {
+            phase: "in_flight",
+            sent: "unknown",
+            category: "provider_error",
+            retrySafe: false,
+            summary: errorText,
+            remediation: "Inspect the remote A2A agent and call bridge_handoff_reconcile if safe.",
+          }),
           now: new Date().toISOString(),
         });
         return ctx.buildRunningOrUncertainResult(
@@ -295,11 +343,19 @@ export class A2ATransportAdapter implements TransportAdapter<A2ATargetConfig> {
         });
       }
       if (obs.state === "failed" || obs.state === "auth_required") {
+        const summary = obs.errorMessage ?? "Remote A2A task failed.";
         return await ctx.finalizeSettledTurn({
           session: activeSession,
           turn: activeTurn,
-          runFailedError: obs.errorMessage ?? "Remote A2A task failed.",
+          runFailedError: summary,
           a2aObserved: obs.a2aObserved,
+          deliveryDiagnosis: {
+            phase: "post_send",
+            sent: "yes",
+            category: obs.state === "auth_required" ? "auth" : "provider_error",
+            retrySafe: false,
+            summary,
+          },
         });
       }
       if (obs.state === "canceled") {

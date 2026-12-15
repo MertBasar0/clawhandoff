@@ -9,7 +9,7 @@ import {
   type SessionRecord,
   type TurnRecord,
 } from "../types.js";
-import type { TransportAdapter, TransportHostContext } from "./types.js";
+import { buildUncertainObserved, type TransportAdapter, type TransportHostContext } from "./types.js";
 
 export class AcpTransportAdapter implements TransportAdapter<AcpTargetConfig> {
   readonly transport = "acp" as const;
@@ -154,11 +154,21 @@ export class AcpTransportAdapter implements TransportAdapter<AcpTargetConfig> {
 
     if (!turn.runId) {
       if (turn.dispatchState !== "prepared") {
+        const errorText =
+          "ACP stdio turn was interrupted before dispatch completion; refusing automatic replay to prevent duplicate execution.";
         ctx.store.markTurnUncertain({
           handoffId: session.handoffId,
           turnId: turn.turnId,
-          errorText:
-            "ACP stdio turn was interrupted before dispatch completion; refusing automatic replay to prevent duplicate execution.",
+          errorText,
+          observed: buildUncertainObserved(ctx, session.handoffId, errorText, {
+            phase: "in_flight",
+            sent: "unknown",
+            category: "provider_error",
+            retrySafe: false,
+            summary: errorText,
+            remediation:
+              "Inspect local repository state and call bridge_handoff_reconcile if no duplicate work ran.",
+          }),
           now: new Date().toISOString(),
         });
         return ctx.buildRunningOrUncertainResult(
@@ -216,6 +226,17 @@ export class AcpTransportAdapter implements TransportAdapter<AcpTargetConfig> {
           session: activeSession,
           turn: activeTurn,
           runFailedError: obs.errorMessage,
+          deliveryDiagnosis: {
+            phase: "post_send",
+            sent: "yes",
+            category: /auth|login|credential|unauthorized/i.test(obs.errorMessage)
+              ? "auth"
+              : /timed? ?out/i.test(obs.errorMessage)
+                ? "timeout"
+                : "provider_error",
+            retrySafe: false,
+            summary: obs.errorMessage,
+          },
         });
       }
       if (obs.state === "cancelled") {
@@ -232,10 +253,21 @@ export class AcpTransportAdapter implements TransportAdapter<AcpTargetConfig> {
         );
       }
       if (obs.state === "not_found") {
+        const errorText =
+          "ACP client restarted while prompt was active; inspect local repository state before continuing.";
         ctx.store.markTurnUncertain({
           handoffId: activeSession.handoffId,
           turnId: activeTurn.turnId,
-          errorText: "ACP client restarted while prompt was active; inspect local repository state before continuing.",
+          errorText,
+          observed: buildUncertainObserved(ctx, activeSession.handoffId, errorText, {
+            phase: "in_flight",
+            sent: "unknown",
+            category: "provider_error",
+            retrySafe: false,
+            summary: errorText,
+            remediation:
+              "Inspect local repository state and call bridge_handoff_reconcile before continuing.",
+          }),
           now: new Date().toISOString(),
         });
         return ctx.buildRunningOrUncertainResult(

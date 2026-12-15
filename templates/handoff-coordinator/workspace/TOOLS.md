@@ -2,12 +2,13 @@
 
 ## Bridge runtime (`@mertbasar0/clawhandoff`)
 
-Live multi-agent handoffs use the `@mertbasar0/clawhandoff` plugin (`openclaw plugins install @mertbasar0/clawhandoff`), which exposes 13 MCP tools over stdio:
+Live multi-agent handoffs use the `@mertbasar0/clawhandoff` plugin (`openclaw plugins install @mertbasar0/clawhandoff`), which exposes 14 MCP tools over stdio:
 
-- `clawhandoff__bridge_preflight` — Check `targetHealthy`, `authReady`, `browserReady`, or `agentCard` before starting a handoff.
+- `clawhandoff__bridge_preflight` — Check `targetHealthy`, `authReady`, `browserReady`, or `agentCard` (including A2A `streaming` and `extensions`) before starting a handoff.
 - `clawhandoff__bridge_handoff_start` — Create or idempotently reattach to a durable SQLite-backed handoff (`gateway`, `browser`, `a2a`, `codex`, `acp`, or `acpx`), optionally inside an isolated `worktreeName`.
+- `clawhandoff__bridge_handoff_start_scoped` — Start a write-confined Linux Bubblewrap ACP handoff (`receiverWriteRoots`), failing closed if the target cannot enforce the exact admitted roots.
 - `clawhandoff__bridge_sessions_list` / `clawhandoff__bridge_session_read` — Inspect allowlisted open Claude Desktop Code chats without exposing unrelated sessions.
-- `clawhandoff__bridge_handoff_start_existing` — Delegate a brief and local file paths into an allowlisted existing Claude Desktop Code / Design Canvas session (`desktop`) without UI automation.
+- `clawhandoff__bridge_handoff_start_existing` — Delegate a task (`profile: "general"` or `"design"`) and local file paths into an allowlisted existing Claude Desktop Code / Design Canvas session (`desktop`) without UI automation.
 - `clawhandoff__bridge_handoff_attach` — Wait for or reconcile the active turn across restarts without duplicate dispatch.
 - `clawhandoff__bridge_handoffs_list` — List durable handoffs stored in SQLite (newest first, filterable by `targetId`, `lifecycleStatus`, and `limit`) without polling remote targets.
 - `clawhandoff__bridge_handoff_inspect` — Read the stored turn, saved reply, verification state, and diagnostics locally without polling or dispatching.
