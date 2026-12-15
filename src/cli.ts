@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { BridgeService } from "./bridge-service.js";
+import { buildClaudeReceiverPolicy } from "./claude-receiver-hook.js";
 import { loadBridgeConfig } from "./config.js";
 import { createBridgeMcpServer } from "./mcp-server.js";
 
@@ -209,6 +212,37 @@ async function runCliCommand(command: string, args: readonly string[]): Promise<
     return true;
   }
 
+  if (command === "receiver-hook") {
+    const action = args[0];
+    const rest = args.slice(1);
+    if (action !== "print-policy") {
+      throw new Error(
+        "Usage: clawhandoff receiver-hook print-policy --session-id <uuid> --cwd <dir> --write-root <dir> [--write-root <dir>...] [--read-root <dir>...] [--policy-file <path>]",
+      );
+    }
+    const sessionId = getFlag(rest, "--session-id");
+    const cwd = getFlag(rest, "--cwd");
+    const writeRoots = getFlags(rest, "--write-root");
+    const readRoots = getFlags(rest, "--read-root");
+    const policyFilePath = getFlag(rest, "--policy-file");
+    if (!sessionId || !cwd || writeRoots.length === 0) {
+      throw new Error(
+        "Usage: clawhandoff receiver-hook print-policy --session-id <uuid> --cwd <dir> --write-root <dir> [--write-root <dir>...] [--read-root <dir>...] [--policy-file <path>]",
+      );
+    }
+    const hookScriptPath = join(dirname(fileURLToPath(import.meta.url)), "claude-receiver-hook.js");
+    const generated = buildClaudeReceiverPolicy({
+      sessionId,
+      cwd,
+      writeRoots,
+      readRoots,
+      policyFilePath,
+      hookScriptPath,
+    });
+    process.stdout.write(JSON.stringify(generated, null, 2) + "\n");
+    return true;
+  }
+
   return false;
 }
 
@@ -218,7 +252,7 @@ async function main(): Promise<void> {
     const handled = await runCliCommand(argv[0], argv.slice(1));
     if (handled) return;
     throw new Error(
-      `Unknown subcommand "${argv[0]}". Supported commands: sessions-list, session-read, claude-design-send, handoff-attach, handoff-inspect (or run without a subcommand to start the MCP stdio server).`,
+      `Unknown subcommand "${argv[0]}". Supported commands: sessions-list, session-read, claude-design-send, handoff-attach, handoff-inspect, receiver-hook (or run without a subcommand to start the MCP stdio server).`,
     );
   }
 

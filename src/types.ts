@@ -188,6 +188,8 @@ export interface AcpTargetConfig {
   cwd?: string;
   model?: string;
   modeId?: string;
+  /** Only the offline, OS-confined local ACP process can accept a matching scoped task. */
+  receiverWriteRoots?: string[];
   permissionMode?: "approve-all" | "approve-reads" | "deny-all";
   rpcTimeoutMs?: number;
 }
@@ -259,6 +261,7 @@ export interface HandoffEnvelopeV2 {
   };
   requestedCapabilities: {
     allowCodeEdit: boolean;
+    receiverWriteRoots?: string[];
     allowBranchPush: boolean;
     allowManagedPublishStage: boolean;
   };

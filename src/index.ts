@@ -16,6 +16,18 @@ export {
   compileInitialHandoffPrompt,
   parseReportedResult,
 } from "./prompt-compiler.js";
+export {
+  buildClaudeReceiverPolicy,
+  checkClaudeReceiverTool,
+  type ClaudeReceiverBoundRoot,
+  type ClaudeReceiverPolicy,
+  type GeneratedClaudeReceiverPolicy,
+} from "./claude-receiver-hook.js";
+export {
+  receiverRootsPin,
+  receiverSandboxPlan,
+  validateReceiverRoots,
+} from "./receiver-sandbox.js";
 export { validateAndNormalizeEnvelope } from "./schema.js";
 export { BridgeStore } from "./store.js";
 export * from "./claude-design-types.js";

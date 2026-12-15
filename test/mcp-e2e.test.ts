@@ -91,6 +91,7 @@ test("MCP Stdio E2E: exposes handoff tools and autonomous-handoff prompt over JS
         "bridge_handoff_reconcile",
         "bridge_handoff_start",
         "bridge_handoff_start_existing",
+        "bridge_handoff_start_scoped",
         "bridge_handoffs_list",
         "bridge_preflight",
         "bridge_retry_verification",

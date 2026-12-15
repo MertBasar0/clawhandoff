@@ -12,6 +12,7 @@ import {
   ReadSessionInputSchema,
   ReconcileHandoffInputSchema,
   RetryVerificationInputSchema,
+  ScopedStartInputSchema,
   StartExistingHandoffBaseSchema,
   StartHandoffInputSchema,
   VerifyGitInputSchema,
@@ -134,6 +135,23 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
       description:
         "Stores the handoff before sending to an OpenClaw Gateway, browser chat, A2A endpoint, Codex app-server, ACP agent, or acpx shared runtime. `envelope.publisherOwner` defaults to `remote_gated` (or configured `defaultPublisherOwner`) unless overridden. Gateway/Codex/ACP/acpx targets support optional isolated `worktreeName`. Observes up to waitBudgetMs and returns `orchestratorDirective` separating `reported` claims from `observed` Git/PR facts.",
       inputSchema: StartHandoffInputSchema.shape,
+    },
+    async (args) => {
+      try {
+        return formatToolSuccess(await service.startHandoff(args));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "bridge_handoff_start_scoped",
+    {
+      title: "Start a Receiver-Confined Handoff",
+      description:
+        "Requires matching operator-approved `receiverWriteRoots` enforced by the offline Linux Bubblewrap ACP receiver (`transport: \"acp\"`). For write-scoped tasks always require this exact tool and never fall back to unscoped dispatch.",
+      inputSchema: ScopedStartInputSchema.shape,
     },
     async (args) => {
       try {

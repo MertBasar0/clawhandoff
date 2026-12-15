@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { realpathSync } from "node:fs";
+import { dirname, join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   normalizeDesignCanvasConfig,
   normalizeDesignFiles,
@@ -29,6 +31,7 @@ import {
   compileInitialHandoffPrompt,
   parseReportedResult,
 } from "./prompt-compiler.js";
+import { validateReceiverRoots } from "./receiver-sandbox.js";
 import { StartExistingHandoffInputSchema, validateAndNormalizeEnvelope } from "./schema.js";
 import { BridgeStore } from "./store.js";
 import {
@@ -48,6 +51,7 @@ import {
   type BridgeConfig,
   type BridgeTargetConfig,
   type DeliveryDiagnosis,
+  type HandoffEnvelopeV2,
   type HandoffResultEnvelopeV2,
   type HandoffSummary,
   type LifecycleStatus,
@@ -180,8 +184,84 @@ export class BridgeService {
     return session.localRepoPath ?? fallbackCwd;
   }
 
+  private requireWriteScope(
+    target: BridgeTargetConfig,
+    envelope: HandoffEnvelopeV2,
+    worktreeName?: string,
+  ): void {
+    const requested = envelope.requestedCapabilities.receiverWriteRoots;
+    const configured = target.transport === "acp" ? target.receiverWriteRoots : undefined;
+    if (!requested && !configured) return;
+    if (
+      !requested ||
+      !configured ||
+      target.transport !== "acp" ||
+      !target.cwd ||
+      JSON.stringify([...requested].sort()) !== JSON.stringify([...configured].sort())
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        "The receiver cannot enforce the requested write roots.",
+        'Configure a local Linux transport: "acp" target with matching receiverWriteRoots and cwd, and invoke bridge_handoff_start_scoped.',
+      );
+    }
+    if (
+      !envelope.requestedCapabilities.allowCodeEdit ||
+      envelope.requestedCapabilities.allowBranchPush ||
+      envelope.publisherOwner !== "none" ||
+      worktreeName
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        "Scoped offline work requires an editable task with no publication or named worktree.",
+      );
+    }
+    try {
+      validateReceiverRoots(configured);
+    } catch (err) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    const overlaps = (a: string, b: string) =>
+      a === b || a.startsWith(b + sep) || b.startsWith(a + sep);
+    const protectedDirs = [
+      realpathSync(this.config.dataDir),
+      realpathSync(join(dirname(fileURLToPath(import.meta.url)), "..")),
+    ];
+    if (this.config.configFilePath) protectedDirs.push(this.config.configFilePath);
+    if (configured.some((root) => protectedDirs.some((dir) => overlaps(dir, root)))) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        "Receiver roots must be separate from bridge state and installed program files.",
+      );
+    }
+    for (const cwd of [target.cwd, envelope.gitContext.localRepoPath].filter((p): p is string => !!p)) {
+      let resolvedCwd: string;
+      try {
+        resolvedCwd = realpathSync(cwd);
+      } catch {
+        throw new BridgeError(
+          "INVALID_CONTRACT_CONFLICT",
+          "The receiver working directory must exist and be inside its granted roots.",
+        );
+      }
+      if (
+        resolvedCwd !== cwd ||
+        !configured.some((root) => cwd === root || cwd.startsWith(root + sep))
+      ) {
+        throw new BridgeError(
+          "INVALID_CONTRACT_CONFLICT",
+          "The receiver working directory must be inside its granted roots.",
+        );
+      }
+    }
+  }
+
   private targetForSession(session: SessionRecord): BridgeTargetConfig {
     const target = this.getTarget(session.targetId);
+    this.requireWriteScope(target, session.envelope, session.worktreeName);
     if (!this.sessionMatchesTarget(session, target)) {
       throw new BridgeError(
         "INVALID_CONTRACT_CONFLICT",
@@ -268,6 +348,7 @@ export class BridgeService {
       this.config.defaultPublisherOwner ?? "remote_gated",
     );
     const target = this.getTarget(params.targetId);
+    this.requireWriteScope(target, normalized, params.worktreeName);
     if (target.transport === "desktop") {
       throw new BridgeError(
         "INVALID_INPUT",
@@ -284,6 +365,18 @@ export class BridgeService {
     // Idempotent requestId check: never create a duplicate handoff if retried with same requestId.
     const existing = this.store.getSessionByRequestId(normalized.requestId);
     if (existing) {
+      const prior = existing.envelope.requestedCapabilities.receiverWriteRoots;
+      const next = normalized.requestedCapabilities.receiverWriteRoots;
+      if (
+        (prior || next) &&
+        (existing.targetId !== params.targetId ||
+          JSON.stringify([...(prior ?? [])].sort()) !== JSON.stringify([...(next ?? [])].sort()))
+      ) {
+        throw new BridgeError(
+          "INVALID_CONTRACT_CONFLICT",
+          "The request ID is already bound to a different receiver write contract.",
+        );
+      }
       return await this.attachHandoff({
         handoffId: existing.handoffId,
         waitBudgetMs: params.waitBudgetMs,
@@ -1158,6 +1251,15 @@ export class BridgeService {
     try {
       const session = this.requireSession(params.handoffId);
       const target = this.targetForSession(session);
+      if (session.envelope.requestedCapabilities.receiverWriteRoots && params.updatedLocalRepoPath) {
+        this.requireWriteScope(target, {
+          ...session.envelope,
+          gitContext: {
+            ...session.envelope.gitContext,
+            localRepoPath: params.updatedLocalRepoPath,
+          },
+        });
+      }
       const latestTurn = this.requireLatestTurn(params.handoffId);
 
       if (

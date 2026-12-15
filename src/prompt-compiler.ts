@@ -69,6 +69,11 @@ export function compileInitialHandoffPrompt(params: {
     `- Pinned Base Commit SHA: \`${g.pinnedBaseCommitSha}\``,
   ];
 
+  if (envelope.requestedCapabilities.receiverWriteRoots) {
+    lines.push(
+      `- Persistent writable directories in the offline receiver: ${JSON.stringify(envelope.requestedCapabilities.receiverWriteRoots)}`,
+    );
+  }
   if (g.pinnedSourceCommitSha) {
     lines.push(`- Pinned Source Commit SHA: \`${g.pinnedSourceCommitSha}\``);
   }

@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { AcpSessionClient, resolveAcpLaunchCommand } from "../acp-client.js";
+import { receiverRootsPin, validateReceiverRoots } from "../receiver-sandbox.js";
 import {
   BridgeError,
   type AcpTargetConfig,
@@ -14,7 +16,42 @@ export class AcpTransportAdapter implements TransportAdapter<AcpTargetConfig> {
   readonly supportsLocalWorktree = true;
   private readonly clients = new Map<string, AcpSessionClient>();
 
-  private getClient(target: AcpTargetConfig): AcpSessionClient {
+  private scopedTargetKey(target: AcpTargetConfig): string {
+    let pin: string;
+    try {
+      pin = receiverRootsPin(target.receiverWriteRoots!, target.cwd!);
+    } catch (err) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    const identity = createHash("sha256")
+      .update(
+        JSON.stringify([
+          target.targetId,
+          target.command,
+          target.args,
+          target.agent,
+          target.modeId,
+          target.model,
+          target.permissionMode,
+        ]),
+      )
+      .digest("hex");
+    return `scoped:${identity}:${pin}`;
+  }
+
+  private getClient(target: AcpTargetConfig, session?: SessionRecord): AcpSessionClient {
+    const pin = target.receiverWriteRoots
+      ? /^acp:scoped:[a-f0-9]{64}:([a-f0-9]{64})#/.exec(session?.remoteSessionKey ?? "")?.[1]
+      : undefined;
+    if (target.receiverWriteRoots && !pin) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        "Scoped launch requires a durable receiver directory identity.",
+      );
+    }
     const key = JSON.stringify([
       target.targetId,
       target.agent,
@@ -24,17 +61,21 @@ export class AcpTransportAdapter implements TransportAdapter<AcpTargetConfig> {
       target.model,
       target.modeId,
       target.permissionMode,
+      pin,
     ]);
     let client = this.clients.get(key);
     if (!client) {
-      client = new AcpSessionClient(target);
+      client = new AcpSessionClient(target, pin);
       this.clients.set(key, client);
     }
     return client;
   }
 
   buildRemoteSessionKey(target: AcpTargetConfig, handoffId: string): string {
-    return `acp:${resolveAcpLaunchCommand(target).agentLabel}#${handoffId}`;
+    const route = target.receiverWriteRoots
+      ? this.scopedTargetKey(target)
+      : resolveAcpLaunchCommand(target).agentLabel;
+    return `acp:${route}#${handoffId}`;
   }
 
   matchesSession(session: SessionRecord, target: AcpTargetConfig): boolean {
@@ -46,6 +87,28 @@ export class AcpTransportAdapter implements TransportAdapter<AcpTargetConfig> {
     params: { targetId: string; repoId?: string; issueQuery?: string },
     ctx: TransportHostContext,
   ): Promise<PreflightResult> {
+    if (target.receiverWriteRoots) {
+      try {
+        validateReceiverRoots(target.receiverWriteRoots);
+      } catch (err) {
+        throw new BridgeError(
+          "INVALID_CONTRACT_CONFLICT",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      return {
+        targetId: params.targetId,
+        transport: "acp",
+        gatewayHealthy: false,
+        agentFound: false,
+        authReady: false,
+        targetHealthy: false,
+        availableAgentIds: [],
+        rivalPullRequests: [],
+        remediation:
+          "Configured offline receiver. Runtime readiness is checked at start of a write-scoped task.",
+      };
+    }
     let targetHealthy = false;
     let authReady = false;
     let availableAgentIds: string[] = [];
@@ -84,7 +147,7 @@ export class AcpTransportAdapter implements TransportAdapter<AcpTargetConfig> {
     waitBudgetMs: number,
     ctx: TransportHostContext,
   ): Promise<HandoffResultEnvelopeV2> {
-    const client = this.getClient(target);
+    const client = this.getClient(target, session);
     const deadline = Date.now() + waitBudgetMs;
     const cwd = ctx.resolveExecutionCwd(session, target.cwd);
     const remoteSessionKey = session.remoteSessionKey ?? this.buildRemoteSessionKey(target, session.handoffId);
@@ -198,7 +261,7 @@ export class AcpTransportAdapter implements TransportAdapter<AcpTargetConfig> {
         "Cannot abort without an accepted run ID. Attach to this handoff to reconcile its submission.",
       );
     }
-    if (!session.remoteSessionId || !(await this.getClient(target).cancelPrompt(session.remoteSessionId, turn.runId))) {
+    if (!session.remoteSessionId || !(await this.getClient(target, session).cancelPrompt(session.remoteSessionId, turn.runId))) {
       throw new BridgeError(
         "RECONCILIATION_UNCERTAIN",
         "ACP agent did not confirm prompt cancellation. Attach to observe its outcome.",

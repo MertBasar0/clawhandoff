@@ -2,6 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawnStdioProcess, terminateProcessTree } from "./process-spawn.js";
+import { receiverSandboxPlan } from "./receiver-sandbox.js";
 import { BridgeError, type AcpTargetConfig } from "./types.js";
 import { BRIDGE_VERSION } from "./version.js";
 
@@ -129,7 +130,7 @@ export class AcpSessionClient {
     }
   >();
 
-  constructor(target: AcpTargetConfig) {
+  constructor(target: AcpTargetConfig, private readonly receiverPin?: string) {
     this.target = target;
     this.timeoutMs = target.rpcTimeoutMs ?? 30_000;
   }
@@ -182,12 +183,27 @@ export class AcpSessionClient {
 
     let child: ChildProcess;
     try {
-      child = spawnStdioProcess({
-        command: launch.command,
-        args: launch.args,
-        cwd: this.target.cwd,
-      });
+      if (this.target.receiverWriteRoots) {
+        if (!this.receiverPin) {
+          throw new BridgeError("INVALID_CONTRACT_CONFLICT", "Missing receiver admission identity.");
+        }
+        const plan = receiverSandboxPlan(
+          this.target.receiverWriteRoots,
+          this.target.cwd ?? "",
+          launch.command,
+          launch.args,
+          this.receiverPin,
+        );
+        child = spawnStdioProcess({ ...plan, env: {}, cwd: "/" });
+      } else {
+        child = spawnStdioProcess({
+          command: launch.command,
+          args: launch.args,
+          cwd: this.target.cwd,
+        });
+      }
     } catch (err) {
+      if (err instanceof BridgeError) throw err;
       throw new BridgeError(
         "TARGET_UNAVAILABLE",
         `Failed to spawn ACP agent "${launch.agentLabel}": ${err instanceof Error ? err.message : String(err)}`,

@@ -185,6 +185,7 @@ const AcpTargetSchema = z
     cwd: z.string().min(1).optional(),
     model: z.string().min(1).optional(),
     modeId: z.string().min(1).optional(),
+    receiverWriteRoots: z.array(z.string().min(1).max(4096)).min(1).max(16).optional(),
     permissionMode: z.enum(["approve-all", "approve-reads", "deny-all"]).optional(),
     rpcTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
   })

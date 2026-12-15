@@ -57,6 +57,14 @@ export const HandoffEnvelopeV2Schema = z.object({
   }),
   requestedCapabilities: z.object({
     allowCodeEdit: z.boolean(),
+    receiverWriteRoots: z
+      .array(safeText(1, 4096))
+      .min(1)
+      .max(16)
+      .optional()
+      .describe(
+        "Persistent writable directories required on the receiver. Must match its operator-configured offline sandbox.",
+      ),
     allowBranchPush: z.boolean(),
     allowManagedPublishStage: z
       .boolean()
@@ -284,6 +292,15 @@ export const StartHandoffInputSchema = z.object({
   waitBudgetMs: WaitBudgetMsSchema.optional(),
   maxAutonomousTurns: z.number().int().nonnegative().nullable().optional()
     .describe("Deprecated compatibility input. Handoffs have no turn limit."),
+});
+
+// A distinct MCP tool prevents older bridges from silently stripping an unknown capability.
+export const ScopedStartInputSchema = StartHandoffInputSchema.extend({
+  envelope: HandoffEnvelopeV2Schema.extend({
+    requestedCapabilities: HandoffEnvelopeV2Schema.shape.requestedCapabilities.extend({
+      receiverWriteRoots: HandoffEnvelopeV2Schema.shape.requestedCapabilities.shape.receiverWriteRoots.unwrap(),
+    }),
+  }),
 });
 
 export const AttachHandoffInputSchema = z.object({
