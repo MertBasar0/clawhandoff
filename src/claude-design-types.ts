@@ -230,6 +230,12 @@ export interface DesignStartEvidence {
   reason: string;
 }
 
+export interface PendingToolApprovalEvidence {
+  toolName: string;
+  toolUseId: string;
+  callRowUuid: string;
+}
+
 export interface DesignCanvasEvidence {
   requested: boolean;
   expectedTypeSlug?: string;
@@ -384,6 +390,7 @@ export interface ClaudeDesignObservedResult {
   milestones: ClaudeDesignMilestones;
   lastVerifiedStage: ClaudeDesignStage;
   missingEvidence: string[];
+  pendingToolApproval?: PendingToolApprovalEvidence;
   diagnosis: ClaudeDeliveryDiagnosis;
   /** Number of actual sender dispatches recorded for this handoff turn (0 or 1). */
   sendsRecorded: number;

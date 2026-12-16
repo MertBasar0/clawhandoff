@@ -860,6 +860,33 @@ export class BridgeStore {
     return row ? this.mapTurn(row, true) : undefined;
   }
 
+  getTurnByNumber(handoffId: string, turnNumber: number): TurnRecord | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM handoff_turns
+         WHERE handoff_id = ? AND turn_number = ?`,
+      )
+      .get(handoffId, turnNumber) as RawRow | undefined;
+    return row ? this.mapTurn(row, true) : undefined;
+  }
+
+  updateTurnCreateParams(
+    handoffId: string,
+    turnId: string,
+    createParamsJson: string,
+    now: string,
+  ): void {
+    this.withTransaction(() => {
+      this.db
+        .prepare(
+          `UPDATE handoff_turns
+           SET create_params_json = ?, updated_at = ?
+           WHERE turn_id = ? AND handoff_id = ?`,
+        )
+        .run(createParamsJson, now, turnId, handoffId);
+    });
+  }
+
   listTurns(handoffId: string): TurnRecord[] {
     const rows = this.db
       .prepare(

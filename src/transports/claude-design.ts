@@ -8,7 +8,11 @@ import {
   type ClaudeDesignObservationResult,
   type ClaudeDesignSendRequest,
 } from "../claude-design-session.js";
-import type { ClaudeDeliveryDiagnosis, ClaudeDesktopTargetConfig } from "../claude-design-types.js";
+import type {
+  ClaudeDeliveryDiagnosis,
+  ClaudeDesignObservedResult,
+  ClaudeDesktopTargetConfig,
+} from "../claude-design-types.js";
 import { targetFingerprint } from "../target-identity.js";
 import { ClaudeDesignArtifactVerifier } from "../verifiers/index.js";
 import {
@@ -23,8 +27,24 @@ import {
 } from "../types.js";
 import type { TransportAdapter, TransportHostContext } from "./types.js";
 
-function projectClaudeDeliveryDiagnosis(diag: ClaudeDeliveryDiagnosis): DeliveryDiagnosis | undefined {
+function projectClaudeDeliveryDiagnosis(
+  diag: ClaudeDeliveryDiagnosis,
+  observed?: ClaudeDesignObservedResult,
+): DeliveryDiagnosis | undefined {
   if (diag.category === "completed") return undefined;
+  const pendingApprovalTool =
+    observed?.milestones.designCanvas?.pendingApprovalToolName ??
+    observed?.pendingToolApproval?.toolName;
+  if (diag.category === "receiver_turn_in_progress" && pendingApprovalTool) {
+    return {
+      phase: "post_send",
+      sent: "yes",
+      category: "permission",
+      retrySafe: false,
+      summary: diag.summary,
+      ...(diag.operatorAction ? { remediation: diag.operatorAction } : {}),
+    };
+  }
   const confirmedUnsent = diag.deliveryOutcome.status === "confirmed_unsent";
   const visible = diag.deliveryOutcome.status === "visible_in_receiver";
   let phase: DeliveryDiagnosis["phase"] = "in_flight";
@@ -252,7 +272,7 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
             reason: message,
             configPath: ctx.config.configFilePath,
           });
-          const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(refusal.diagnosis);
+          const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(refusal.diagnosis, refusal);
           ctx.store.settleTurn({
             handoffId,
             turnId,
@@ -338,7 +358,7 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
       }
 
       if (obs.state === "refused" || obs.state === "failed") {
-        const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(obs.observed.diagnosis);
+        const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(obs.observed.diagnosis, obs.observed);
         ctx.store.settleTurn({
           handoffId,
           turnId,
@@ -368,7 +388,7 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
       }
 
       if (obs.state === "uncertain") {
-        const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(obs.observed.diagnosis);
+        const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(obs.observed.diagnosis, obs.observed);
         const observedPayload: ObservedResult = {
           reachableRefVerified: false,
           reconciledPrState: "none",
@@ -399,7 +419,7 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
           observerWaitExpired: true,
           configPath: ctx.config.configFilePath,
         });
-        const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(finalObs.observed.diagnosis);
+        const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(finalObs.observed.diagnosis, finalObs.observed);
         const observedPayload: ObservedResult = {
           reachableRefVerified: false,
           reconciledPrState: "none",

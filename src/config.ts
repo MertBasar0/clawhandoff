@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, parse } from "node:path";
 import { z } from "zod";
 import {
   BridgeError,
@@ -232,8 +232,32 @@ const ClaudeDesktopTargetSchema = z
   })
   .strict();
 
+const ClaudeCliTargetSchema = z
+  .object({
+    transport: z.literal("claude-cli"),
+    targetId: z.string().min(1),
+    executable: z.string().min(1).refine(isAbsolute, "Supply an absolute Claude executable path."),
+    executableArgs: z.array(z.string().min(1)).max(32).optional(),
+    cwd: z
+      .string()
+      .min(1)
+      .refine((v) => isAbsolute(v) && parse(v).root !== v, "Supply an absolute project directory (not a volume root).")
+      .optional(),
+    permissionMode: z.enum(["bypassPermissions", "acceptEdits"]).optional(),
+    tools: z.array(z.string().trim().min(1).max(128)).min(1).max(32).optional(),
+    model: z.string().min(1).optional(),
+    effort: z.enum(["low", "medium", "high", "max"]).optional(),
+    safeMode: z.boolean().optional(),
+    strictMcpConfig: z.boolean().optional(),
+    disableSlashCommands: z.boolean().optional(),
+    staleHeartbeatMs: z.number().int().min(5_000).max(600_000).optional(),
+    rpcTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
+  })
+  .strict();
+
 const BridgeTargetSchema: z.ZodType<BridgeTargetConfig, z.ZodTypeDef, unknown> = z.union([
   ClaudeDesktopTargetSchema,
+  ClaudeCliTargetSchema,
   BrowserTargetSchema,
   A2ATargetSchema,
   CodexTargetSchema,

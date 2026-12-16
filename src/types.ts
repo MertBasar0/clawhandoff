@@ -60,7 +60,15 @@ export type DispatchState =
 
 export type ReconciledPrState = "none" | "open_verified" | "uncertain_in_flight";
 
-export type TargetTransport = "gateway" | "browser" | "a2a" | "codex" | "acp" | "acpx" | "desktop";
+export type TargetTransport =
+  | "gateway"
+  | "browser"
+  | "a2a"
+  | "codex"
+  | "acp"
+  | "acpx"
+  | "desktop"
+  | "claude-cli";
 
 export interface GatewayTargetConfig {
   transport?: "gateway";
@@ -217,6 +225,42 @@ export interface AcpxTargetConfig {
   ttlMs?: number;
 }
 
+export type ClaudeCliPermissionMode = "bypassPermissions" | "acceptEdits";
+
+export interface ClaudeCliObservedResult {
+  cliSessionId: string;
+  permissionMode: ClaudeCliPermissionMode;
+  verifiedInit: boolean;
+  desktopResumeCommand: string;
+  permissionDenials?: string[];
+}
+
+export interface ClaudeCliTargetConfig {
+  transport: "claude-cli";
+  targetId: string;
+  /** Absolute path to the local native Claude Code CLI executable (`claude.exe` / `claude`). */
+  executable: string;
+  /** Optional prefix arguments (for running a fake CLI harness in tests). */
+  executableArgs?: string[];
+  /** Default absolute project working directory when no isolated worktree or localRepoPath is active. */
+  cwd?: string;
+  /** Native Claude CLI permission mode (defaults to "bypassPermissions"). Pinned per handoff session. */
+  permissionMode?: ClaudeCliPermissionMode;
+  /** Strict tool allowlist passed via `--tools` (defaults to ["Read", "Glob", "Grep", "Edit", "Write"]). */
+  tools?: string[];
+  model?: string;
+  effort?: "low" | "medium" | "high" | "max";
+  /** Pass `--safe-mode` (default true). */
+  safeMode?: boolean;
+  /** Pass `--strict-mcp-config` (default true). */
+  strictMcpConfig?: boolean;
+  /** Pass `--disable-slash-commands` (default true). */
+  disableSlashCommands?: boolean;
+  /** Milliseconds without a worker heartbeat before an active turn becomes uncertain (default 60_000). */
+  staleHeartbeatMs?: number;
+  rpcTimeoutMs?: number;
+}
+
 export type BridgeTargetConfig =
   | GatewayTargetConfig
   | BrowserTargetConfig
@@ -224,7 +268,8 @@ export type BridgeTargetConfig =
   | CodexTargetConfig
   | AcpTargetConfig
   | AcpxTargetConfig
-  | ClaudeDesktopTargetConfig;
+  | ClaudeDesktopTargetConfig
+  | ClaudeCliTargetConfig;
 
 export interface BridgeConfig {
   /** Resolved by the config loader when loaded from a JSON file. */
@@ -318,6 +363,7 @@ export interface ObservedResult {
   reconciledPrUrl?: string;
   verificationNotes?: string[];
   claudeDesign?: ClaudeDesignObservedResult;
+  claudeCli?: ClaudeCliObservedResult;
   a2a?: A2AObservedExtensionResult;
   deliveryDiagnosis?: DeliveryDiagnosis;
 }

@@ -116,7 +116,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
     {
       title: "Bridge Preflight Check",
       description:
-        "Checks the configured target (OpenClaw Gateway, browser chat, A2A Agent Card, local Codex app-server, ACP agent, acpx shared runtime, or Claude Desktop Code) and optional rival PR warnings. Inspect targetHealthy/authReady (and browserReady for browser targets or agentCard for A2A targets).",
+        "Checks the configured target (OpenClaw Gateway, browser chat, A2A Agent Card, local Codex app-server, ACP agent, acpx shared runtime, native Claude CLI, or Claude Desktop Code) and optional rival PR warnings. Inspect targetHealthy/authReady (and browserReady for browser targets or agentCard for A2A targets).",
       inputSchema: PreflightInputSchema.shape,
     },
     async (args) => {
@@ -133,7 +133,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
     {
       title: "Start Durable Agent Handoff",
       description:
-        "Stores the handoff before sending to an OpenClaw Gateway, browser chat, A2A endpoint, Codex app-server, ACP agent, or acpx shared runtime. `envelope.publisherOwner` defaults to `remote_gated` (or configured `defaultPublisherOwner`) unless overridden. Gateway/Codex/ACP/acpx targets support optional isolated `worktreeName`. Observes up to waitBudgetMs and returns `orchestratorDirective` separating `reported` claims from `observed` Git/PR facts.",
+        "Stores the handoff before sending to an OpenClaw Gateway, browser chat, A2A endpoint, Codex app-server, ACP agent, acpx shared runtime, or native Claude Code CLI (`claude-cli`). `envelope.publisherOwner` defaults to `remote_gated` (or configured `defaultPublisherOwner`) unless overridden. Gateway/Codex/ACP/acpx/claude-cli targets support optional isolated `worktreeName`. Observes up to waitBudgetMs and returns `orchestratorDirective` separating `reported` claims from `observed` Git/PR facts.",
       inputSchema: StartHandoffInputSchema.shape,
     },
     async (args) => {
@@ -322,7 +322,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
     {
       title: "Abort Remote Handoff Run",
       description:
-        "Cancels a Gateway run, A2A task, Codex turn, ACP prompt, or acpx shared turn by its active ID, or closes an unsent turn. For submitted browser turns (or local abandonment), localOnly=true closes local tracking without stopping the remote session.",
+        "Cancels a Gateway run, A2A task, Codex turn, ACP prompt, acpx shared turn, or detached Claude CLI worker by its active ID, or closes an unsent turn. For submitted browser turns (or local abandonment), localOnly=true closes local tracking without stopping the remote session.",
       inputSchema: AbortHandoffInputSchema.shape,
     },
     async (args) => {

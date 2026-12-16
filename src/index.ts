@@ -17,6 +17,12 @@ export {
   parseReportedResult,
 } from "./prompt-compiler.js";
 export {
+  buildClaudeCliArgs,
+  parseClaudeCliWorkerSpec,
+  runClaudeCliWorker,
+  type ClaudeCliWorkerSpec,
+} from "./claude-cli-worker.js";
+export {
   buildClaudeReceiverPolicy,
   checkClaudeReceiverTool,
   type ClaudeReceiverBoundRoot,

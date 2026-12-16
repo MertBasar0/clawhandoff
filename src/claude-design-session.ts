@@ -1678,6 +1678,14 @@ export async function observeClaudeDesignTask(
     lastVerifiedStage = "sender_accepted";
   }
 
+  const effectivePermissionMode = turnAnalysis.receiverPermissionMode ?? currentPermissionMode;
+  const pendingToolApproval =
+    !turnAnalysis.turnClosed &&
+    turnAnalysis.pendingToolApproval &&
+    effectivePermissionMode !== "bypassPermissions"
+      ? turnAnalysis.pendingToolApproval
+      : undefined;
+
   // Compute exact missing evidence list.
   const missingEvidence: string[] = [];
   if (!senderAcceptedObserved) missingEvidence.push("sender_acceptance_receipt");
@@ -1692,6 +1700,8 @@ export async function observeClaudeDesignTask(
   }
   if (effectiveDesignCanvas?.pendingApprovalToolName) {
     missingEvidence.push("awaiting_desktop_mcp_tool_permission");
+  } else if (pendingToolApproval) {
+    missingEvidence.push(`awaiting_desktop_tool_permission:${pendingToolApproval.toolName}`);
   }
   if (!turnAnalysis.designStarted.observed) {
     missingEvidence.push("no_concrete_design_decision_or_first_output");
@@ -1701,7 +1711,6 @@ export async function observeClaudeDesignTask(
     else missingEvidence.push("turn_not_closed_with_clean_stop_and_desktop_commit");
   }
 
-  const effectivePermissionMode = turnAnalysis.receiverPermissionMode ?? currentPermissionMode;
   const permissionAssessment = assessPermissionCompatibility(
     req.title,
     effectivePermissionMode,
@@ -1807,12 +1816,15 @@ export async function observeClaudeDesignTask(
       ? `design started (${turnAnalysis.designStarted.basis})`
       : "awaiting concrete design decision or verified task-associated output";
     const pendingMcpTool = effectiveDesignCanvas?.pendingApprovalToolName;
-    const mcpWaitNote = pendingMcpTool
+    const pendingToolName = pendingMcpTool ?? pendingToolApproval?.toolName;
+    const toolWaitNote = pendingMcpTool
       ? `; awaiting interactive Claude Desktop MCP tool permission for ${pendingMcpTool}`
-      : "";
+      : pendingToolName
+        ? `; awaiting interactive Claude Desktop tool permission for ${pendingToolName}`
+        : "";
     diagnosis = {
       category: "receiver_turn_in_progress",
-      summary: `Request is visible in "${req.title}" (turn in progress): ${filePart}; ${designPart}${mcpWaitNote}; awaiting clean turn closure.`,
+      summary: `Request is visible in "${req.title}" (turn in progress): ${filePart}; ${designPart}${toolWaitNote}; awaiting clean turn closure.`,
       senderTransport: okSenderTransport,
       deliveryOutcome: {
         status: "visible_in_receiver",
@@ -1826,7 +1838,9 @@ export async function observeClaudeDesignTask(
       ...(stopInfo ? { providerStop: stopInfo } : {}),
       operatorAction: pendingMcpTool
         ? `Target chat ${targetChatTag} has invoked ${pendingMcpTool} and is waiting for MCP tool permission in Claude Desktop. Approve (or choose "Always allow" if intended for this chat) in Claude Desktop without resending, then continue observing via ${reattachCommand}.`
-        : `No resend needed for ${targetChatTag}. Continue observing via ${reattachCommand}.`,
+        : pendingToolName
+          ? `Target chat ${targetChatTag} has invoked ${pendingToolName} while in permissionMode="${effectivePermissionMode}" and is waiting for tool permission in Claude Desktop. Approve or deny the prompt in Claude Desktop without resending, then continue observing via ${reattachCommand}.`
+          : `No resend needed for ${targetChatTag}. Continue observing via ${reattachCommand}.`,
       reattachCommand,
       reattachMcpTool: { tool: "bridge_handoff_attach", arguments: { handoffId: req.handoffId } },
     };
@@ -2104,6 +2118,7 @@ export async function observeClaudeDesignTask(
       milestones,
       lastVerifiedStage,
       missingEvidence,
+      ...(pendingToolApproval ? { pendingToolApproval } : {}),
       diagnosis,
       sendsRecorded,
     },

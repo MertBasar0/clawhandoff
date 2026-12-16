@@ -18,6 +18,7 @@ import type {
   NormalizedDesignCanvasConfig,
   NormalizedDesignFile,
   NormalizedDesignOutputTarget,
+  PendingToolApprovalEvidence,
   UnmatchedFileRead,
 } from "./claude-design-types.js";
 
@@ -677,6 +678,7 @@ export interface AnalyzeClaudeDesignTurnOutput {
   filesOpened: FileEvidenceSummary;
   designStarted: DesignStartEvidence;
   designCanvas?: DesignCanvasEvidence;
+  pendingToolApproval?: PendingToolApprovalEvidence;
   /** True when the transcript has structural anomalies that prevent verifying the turn. */
   ambiguous?: boolean;
   ambiguousReason?: string;
@@ -1069,6 +1071,7 @@ export function analyzeClaudeDesignTurn(
     containerCreated: false,
     filesPublished: false,
   };
+  let pendingToolApproval: PendingToolApprovalEvidence | undefined;
 
   for (const { row, b } of calls) {
     const parsedToolId = id.safeParse(b.id);
@@ -1083,6 +1086,13 @@ export function analyzeClaudeDesignTurn(
         canvasObservedActivity = true;
         canvasState.pendingApprovalToolName = toolName;
         canvasState.pendingApprovalToolUseId = toolUseId;
+      }
+      if (!turnClosed && toolName) {
+        pendingToolApproval = {
+          toolName,
+          toolUseId,
+          callRowUuid: row.uuid,
+        };
       }
       continue;
     }
@@ -1475,5 +1485,6 @@ export function analyzeClaudeDesignTurn(
     filesOpened,
     designStarted,
     ...(canvasObservedActivity ? { designCanvas: canvasState } : {}),
+    ...(pendingToolApproval ? { pendingToolApproval } : {}),
   };
 }

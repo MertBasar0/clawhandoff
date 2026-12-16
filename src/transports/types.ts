@@ -5,6 +5,7 @@ import type {
   A2AObservedExtensionResult,
   BridgeConfig,
   BridgeTargetConfig,
+  ClaudeCliObservedResult,
   DeliveryDiagnosis,
   HandoffResultEnvelopeV2,
   ObservedResult,
@@ -53,6 +54,7 @@ export interface TransportHostContext {
     runFailedError?: string;
     a2aInputRequired?: boolean;
     a2aObserved?: A2AObservedExtensionResult;
+    claudeCliObserved?: ClaudeCliObservedResult;
     deliveryDiagnosis?: DeliveryDiagnosis;
   }): Promise<HandoffResultEnvelopeV2>;
   buildRunningOrUncertainResult(

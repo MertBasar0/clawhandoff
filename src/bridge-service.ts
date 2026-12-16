@@ -50,6 +50,7 @@ import {
   type A2AObservedExtensionResult,
   type BridgeConfig,
   type BridgeTargetConfig,
+  type ClaudeCliObservedResult,
   type DeliveryDiagnosis,
   type HandoffEnvelopeV2,
   type HandoffResultEnvelopeV2,
@@ -1619,9 +1620,18 @@ export class BridgeService {
     runFailedError?: string;
     a2aInputRequired?: boolean;
     a2aObserved?: A2AObservedExtensionResult;
+    claudeCliObserved?: ClaudeCliObservedResult;
     deliveryDiagnosis?: DeliveryDiagnosis;
   }): Promise<HandoffResultEnvelopeV2> {
-    const { session, turn, runFailedError, a2aInputRequired, a2aObserved, deliveryDiagnosis } = params;
+    const {
+      session,
+      turn,
+      runFailedError,
+      a2aInputRequired,
+      a2aObserved,
+      claudeCliObserved,
+      deliveryDiagnosis,
+    } = params;
     const rawReply =
       params.terminalReplyText?.trim()
         ? params.terminalReplyText
@@ -1646,6 +1656,7 @@ export class BridgeService {
         reconciledPrUrl: prCheck.prUrl,
         verificationNotes: [runFailedError],
         ...(a2aObserved ? { a2a: a2aObserved } : {}),
+        ...(claudeCliObserved ? { claudeCli: claudeCliObserved } : {}),
         ...(deliveryDiagnosis ? { deliveryDiagnosis } : {}),
       };
       const evalRes = evaluateOrchestratorDirective({
@@ -1691,13 +1702,21 @@ export class BridgeService {
     if (saved.turnId !== turn.turnId || !hasPendingReply(saved)) {
       return this.inspectHandoff({ handoffId: session.handoffId, expectedTurnId: turn.turnId });
     }
-    return await this.verifyCheckpoint(session, saved, { a2aObserved, deliveryDiagnosis });
+    return await this.verifyCheckpoint(session, saved, {
+      a2aObserved,
+      claudeCliObserved,
+      deliveryDiagnosis,
+    });
   }
 
   private async verifyCheckpoint(
     session: SessionRecord,
     turn: TurnRecord & { rawReplyText: string; reported: ReportedResult },
-    extras?: { a2aObserved?: A2AObservedExtensionResult; deliveryDiagnosis?: DeliveryDiagnosis },
+    extras?: {
+      a2aObserved?: A2AObservedExtensionResult;
+      claudeCliObserved?: ClaudeCliObservedResult;
+      deliveryDiagnosis?: DeliveryDiagnosis;
+    },
   ): Promise<HandoffResultEnvelopeV2> {
     const reported = turn.reported;
     const pubLedger = this.store.getPublicationLedger(session.handoffId);
@@ -1710,6 +1729,9 @@ export class BridgeService {
       observed = await this.observeCandidate(session, candidateRef, reported);
       if (extras?.a2aObserved) {
         observed = { ...observed, a2a: extras.a2aObserved };
+      }
+      if (extras?.claudeCliObserved) {
+        observed = { ...observed, claudeCli: extras.claudeCliObserved };
       }
       if (extras?.deliveryDiagnosis) {
         observed = { ...observed, deliveryDiagnosis: extras.deliveryDiagnosis };

@@ -3,6 +3,7 @@ import { A2ATransportAdapter } from "./a2a.js";
 import { AcpTransportAdapter } from "./acp.js";
 import { AcpxTransportAdapter } from "./acpx.js";
 import { BrowserTransportAdapter } from "./browser.js";
+import { ClaudeCliTransportAdapter } from "./claude-cli.js";
 import { ClaudeDesktopTransportAdapter } from "./claude-design.js";
 import { CodexTransportAdapter } from "./codex.js";
 import { GatewayTransportAdapter } from "./gateway.js";
@@ -14,6 +15,7 @@ export {
   AcpTransportAdapter,
   AcpxTransportAdapter,
   BrowserTransportAdapter,
+  ClaudeCliTransportAdapter,
   ClaudeDesktopTransportAdapter,
   CodexTransportAdapter,
   GatewayTransportAdapter,
@@ -28,6 +30,7 @@ export function createDefaultTransportAdapters(): Map<TargetTransport, Transport
     new AcpTransportAdapter(),
     new AcpxTransportAdapter(),
     new ClaudeDesktopTransportAdapter(),
+    new ClaudeCliTransportAdapter(),
   ];
   return new Map(adapters.map((adapter) => [adapter.transport, adapter]));
 }

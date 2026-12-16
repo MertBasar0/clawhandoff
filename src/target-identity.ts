@@ -6,6 +6,7 @@ import { normalizeA2ABaseUrl, parseBrowserSessionRoute } from "./config.js";
 export function inferTransportFromSessionKey(remoteSessionKey?: string): TargetTransport {
   const key = remoteSessionKey ?? "";
   if (key.startsWith("desktop:")) return "desktop";
+  if (key.startsWith("claude-cli:")) return "claude-cli";
   if (key.startsWith("browser:")) return "browser";
   if (key.startsWith("a2a:")) return "a2a";
   if (key.startsWith("codex:")) return "codex";
@@ -30,6 +31,10 @@ export function canonical(value: unknown): unknown {
 /** Pin executable/arguments, workspace, transport, permission policy and endpoint, not secret values. */
 export function targetFingerprint(target: BridgeTargetConfig): string {
   const normalized = { ...target, transport: target.transport ?? "gateway" } as Record<string, unknown>;
+  if (target.transport === "claude-cli") {
+    normalized.executable = resolve(target.executable);
+    if (target.cwd) normalized.cwd = resolve(target.cwd);
+  }
   if (target.transport === "codex" || target.transport === "acp" || target.transport === "acpx") {
     normalized.cwd = resolve(target.cwd ?? process.cwd());
   } else if (typeof normalized.cwd === "string") {

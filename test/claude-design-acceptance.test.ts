@@ -2282,3 +2282,80 @@ test("claude desktop general profile settles COMPLETE on verified turn closure w
     lab.cleanup();
   }
 });
+
+test("claude desktop default-mode chat waiting on generic tool approval surfaces permission DeliveryDiagnosis", async () => {
+  const lab = createDesignLab();
+  try {
+    const svc = new BridgeService(lab.config);
+    try {
+      const started = await svc.startExistingHandoff({
+        targetId: "claude-design",
+        existingSession: { title: lab.chatA.title },
+        envelope: {
+          schemaVersion: "0.2",
+          requestId: "req-tool-approval-1",
+          workspaceId: lab.workspaceA,
+          title: "Inspect git status",
+          outcome: "Inspect the workspace git status and report clean/dirty files.",
+          mode: "investigate",
+          publisherOwner: "none",
+          gitContext: { repoId: "example/repo", pinnedBaseCommitSha: "0".repeat(40) },
+          requestedCapabilities: {
+            allowCodeEdit: false,
+            allowBranchPush: false,
+            allowManagedPublishStage: false,
+          },
+          advisoryInstructions: [],
+          priorEvidence: [],
+          acceptanceCriteria: ["Report git status."],
+        },
+        waitBudgetMs: 0,
+      });
+
+      const send = lab.readFakeState().sends[0]!;
+      const { turnId, inputUuid } = lab.appendPeerTurnStart(lab.chatA, send.msgId, send.body);
+
+      // Append an assistant tool_use for PowerShell WITHOUT a tool_result yet (simulating Desktop "Allow once" pause).
+      const callUuid = randomUUID();
+      const toolUseId = `toolu_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      appendFileSync(
+        lab.chatA.transcriptFile,
+        JSON.stringify({
+          type: "assistant",
+          sessionId: lab.chatA.cliSessionId,
+          uuid: callUuid,
+          parentUuid: inputUuid,
+          turnPromptId: turnId,
+          message: {
+            id: `msg_${randomUUID().slice(0, 8)}`,
+            stop_reason: "tool_use",
+            content: [
+              {
+                type: "tool_use",
+                id: toolUseId,
+                name: "PowerShell",
+                input: { command: "git status" },
+              },
+            ],
+          },
+        }) + "\n",
+      );
+
+      const waiting = await svc.attachHandoff({ handoffId: started.handoffId, waitBudgetMs: 0 });
+      assert.equal(waiting.lifecycleStatus, "running");
+      assert.equal(waiting.observed.claudeDesign?.pendingToolApproval?.toolName, "PowerShell");
+      assert.ok(
+        waiting.observed.claudeDesign?.missingEvidence.includes("awaiting_desktop_tool_permission:PowerShell"),
+      );
+      assert.equal(waiting.observed.deliveryDiagnosis?.phase, "post_send");
+      assert.equal(waiting.observed.deliveryDiagnosis?.sent, "yes");
+      assert.equal(waiting.observed.deliveryDiagnosis?.category, "permission");
+      assert.equal(waiting.observed.deliveryDiagnosis?.retrySafe, false);
+      assert.match(waiting.observed.deliveryDiagnosis?.remediation ?? "", /PowerShell/);
+    } finally {
+      await svc.close();
+    }
+  } finally {
+    lab.cleanup();
+  }
+});
