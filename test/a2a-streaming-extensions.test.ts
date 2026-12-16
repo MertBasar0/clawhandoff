@@ -495,3 +495,95 @@ test("A2A extensions fail-closed: rejects missing server-required extension, una
     await srv.close();
   }
 });
+
+test("A2A resource bounds (CWE-400): rejects oversized Agent Card JSON, unterminated SSE frames, and excessive artifacts", async () => {
+  let scenario: "huge-card" | "huge-sse-frame" | "too-many-artifacts" = "huge-card";
+  const srv = await startMockServer(async (req, res) => {
+    if (req.method === "GET" && req.url === "/.well-known/agent-card.json") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (scenario === "huge-card") {
+        res.end(JSON.stringify({ name: "Huge", pad: "x".repeat(600 * 1024) }));
+      } else {
+        res.end(
+          JSON.stringify({
+            name: "Bounded-Test",
+            capabilities: { streaming: true },
+            supportedInterfaces: [{ url: `${srv.baseUrl}/rpc`, protocolBinding: "JSONRPC", protocolVersion: "1.0" }],
+          }),
+        );
+      }
+      return;
+    }
+
+    if (scenario === "huge-sse-frame") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write("data: " + "A".repeat(1_100 * 1024));
+      res.end();
+      return;
+    }
+
+    if (scenario === "too-many-artifacts") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      for (let i = 0; i < 70; i += 1) {
+        res.write(
+          `data: ${JSON.stringify({
+            jsonrpc: "2.0",
+            id: "1",
+            result: {
+              artifactUpdate: {
+                taskId: "t-flood",
+                artifact: { artifactId: `a-${i}`, parts: [{ text: "ok" }] },
+              },
+            },
+          })}\n\n`,
+        );
+      }
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    // 1. Oversized Agent Card rejected before parsing full body
+    const env1 = makeTestEnv({ transport: "a2a", targetId: "bound-1", url: srv.baseUrl });
+    const svc1 = new BridgeService(env1.config);
+    try {
+      await assert.rejects(() => svc1.preflight({ targetId: "bound-1" }), /exceeded maximum allowed response size/i);
+    } finally {
+      await svc1.close();
+      env1.cleanup();
+    }
+
+    // 2. Oversized unterminated SSE frame rejected with CONTRACT_VIOLATION
+    scenario = "huge-sse-frame";
+    const env2 = makeTestEnv({ transport: "a2a", targetId: "bound-2", url: srv.baseUrl });
+    const svc2 = new BridgeService(env2.config);
+    try {
+      await assert.rejects(
+        () => svc2.startHandoff({ targetId: "bound-2", waitBudgetMs: 2_000, envelope: env2.makeEnvelope() }),
+        /exceeded maximum frame size/i,
+      );
+    } finally {
+      await svc2.close();
+      env2.cleanup();
+    }
+
+    // 3. Excessive distinct artifacts rejected with CONTRACT_VIOLATION
+    scenario = "too-many-artifacts";
+    const env3 = makeTestEnv({ transport: "a2a", targetId: "bound-3", url: srv.baseUrl });
+    const svc3 = new BridgeService(env3.config);
+    try {
+      await assert.rejects(
+        () => svc3.startHandoff({ targetId: "bound-3", waitBudgetMs: 2_000, envelope: env3.makeEnvelope() }),
+        /exceeded maximum retained artifacts/i,
+      );
+    } finally {
+      await svc3.close();
+      env3.cleanup();
+    }
+  } finally {
+    await srv.close();
+  }
+});

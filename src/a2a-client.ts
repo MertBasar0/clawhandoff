@@ -11,6 +11,61 @@ import {
 /** Domain-agnostic optional A2A extension URI for structured verified handoff artifacts. */
 export const CLAWHANDOFF_VERIFIED_HANDOFF_EXTENSION_URI = "urn:clawhandoff:verified-handoff:v1";
 
+/** Hard memory/resource bounds (CWE-400) applied to all A2A JSON, SSE, and artifact peer responses. */
+const MAX_A2A_AGENT_CARD_BYTES = 512 * 1024;
+const MAX_A2A_JSON_BYTES = 4 * 1024 * 1024;
+const MAX_A2A_SSE_FRAME_BYTES = 1 * 1024 * 1024;
+const MAX_A2A_SSE_TOTAL_BYTES = 16 * 1024 * 1024;
+const MAX_A2A_ARTIFACTS = 64;
+const MAX_A2A_ARTIFACT_TEXT_CHARS = 2 * 1024 * 1024;
+const MAX_A2A_TOTAL_ARTIFACT_TEXT_CHARS = 4 * 1024 * 1024;
+const MAX_A2A_VERIFIED_ARTIFACTS = 64;
+
+async function readBoundedJson(response: Response, maxBytes: number, label: string): Promise<unknown> {
+  if (!response.body) {
+    const raw = await response.text();
+    if (Buffer.byteLength(raw, "utf8") > maxBytes) {
+      throw new BridgeError(
+        "CONTRACT_VIOLATION",
+        `${label} exceeded maximum allowed response size (${maxBytes} bytes).`,
+      );
+    }
+    return JSON.parse(raw) as unknown;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore cancel error
+          }
+          throw new BridgeError(
+            "CONTRACT_VIOLATION",
+            `${label} exceeded maximum allowed response size (${maxBytes} bytes).`,
+          );
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore lock release error
+    }
+  }
+  const merged = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+  return JSON.parse(merged.toString("utf8")) as unknown;
+}
+
 export interface ResolvedAgentCard {
   name: string;
   version?: string;
@@ -189,7 +244,23 @@ function parseVerifiedArtifactItem(raw: unknown): A2AVerifiedArtifactRecord | un
 
 function extractVerifiedArtifactsFromList(rawArtifacts: unknown): A2AVerifiedArtifactRecord[] {
   if (!Array.isArray(rawArtifacts)) return [];
+  if (rawArtifacts.length > MAX_A2A_ARTIFACTS) {
+    throw new BridgeError(
+      "CONTRACT_VIOLATION",
+      `A2A response exceeded maximum retained artifacts (${MAX_A2A_ARTIFACTS}).`,
+    );
+  }
   const out: A2AVerifiedArtifactRecord[] = [];
+  const pushBounded = (parsed: A2AVerifiedArtifactRecord | undefined) => {
+    if (!parsed) return;
+    if (out.length >= MAX_A2A_VERIFIED_ARTIFACTS) {
+      throw new BridgeError(
+        "CONTRACT_VIOLATION",
+        `A2A response exceeded maximum verified artifact metadata records (${MAX_A2A_VERIFIED_ARTIFACTS}).`,
+      );
+    }
+    out.push(parsed);
+  };
   for (const rawArtifact of rawArtifacts) {
     const artifact = asRecord(rawArtifact);
     if (!artifact) continue;
@@ -198,15 +269,15 @@ function extractVerifiedArtifactsFromList(rawArtifacts: unknown): A2AVerifiedArt
     if (extMeta) {
       if (Array.isArray(extMeta.artifacts)) {
         for (const entry of extMeta.artifacts) {
-          const parsed = parseVerifiedArtifactItem(entry);
-          if (parsed) out.push(parsed);
+          pushBounded(parseVerifiedArtifactItem(entry));
         }
       } else {
-        const parsed = parseVerifiedArtifactItem({
-          name: readString(artifact, "name") ?? readString(artifact, "artifactId"),
-          ...extMeta,
-        });
-        if (parsed) out.push(parsed);
+        pushBounded(
+          parseVerifiedArtifactItem({
+            name: readString(artifact, "name") ?? readString(artifact, "artifactId"),
+            ...extMeta,
+          }),
+        );
       }
     }
     const parts = Array.isArray(artifact.parts) ? artifact.parts : Array.isArray(artifact.content) ? artifact.content : [];
@@ -216,19 +287,19 @@ function extractVerifiedArtifactsFromList(rawArtifacts: unknown): A2AVerifiedArt
       if (!data) continue;
       if (Array.isArray(data.artifacts)) {
         for (const entry of data.artifacts) {
-          const parsed = parseVerifiedArtifactItem(entry);
-          if (parsed) out.push(parsed);
+          pushBounded(parseVerifiedArtifactItem(entry));
         }
       } else if (
         readString(data, "sha256") ||
         readString(data, "verificationStatus") ||
         readString(data, "extensionUri") === CLAWHANDOFF_VERIFIED_HANDOFF_EXTENSION_URI
       ) {
-        const parsed = parseVerifiedArtifactItem({
-          name: readString(artifact, "name") ?? readString(artifact, "artifactId"),
-          ...data,
-        });
-        if (parsed) out.push(parsed);
+        pushBounded(
+          parseVerifiedArtifactItem({
+            name: readString(artifact, "name") ?? readString(artifact, "artifactId"),
+            ...data,
+          }),
+        );
       }
     }
   }
@@ -592,8 +663,9 @@ export class A2AClient {
 
       let rawCard: unknown;
       try {
-        rawCard = await response.json();
+        rawCard = await readBoundedJson(response, MAX_A2A_AGENT_CARD_BYTES, `A2A Agent Card at "${cardUrl}"`);
       } catch (err) {
+        if (err instanceof BridgeError) throw err;
         throw new BridgeError(
           "TARGET_UNAVAILABLE",
           `A2A Agent Card at "${cardUrl}" returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
@@ -728,8 +800,9 @@ export class A2AClient {
 
     let parsed: unknown;
     try {
-      parsed = await response.json();
-    } catch {
+      parsed = await readBoundedJson(response, MAX_A2A_JSON_BYTES, `A2A JSON-RPC "${method}" response from "${card.rpcUrl}"`);
+    } catch (err) {
+      if (err instanceof BridgeError) throw err;
       throw new BridgeError(
         "TARGET_UNAVAILABLE",
         `A2A endpoint "${card.rpcUrl}" returned non-JSON HTTP ${response.status} on "${method}".`,
@@ -857,8 +930,9 @@ export class A2AClient {
       clearTimeout(budgetTimer);
       let parsed: unknown;
       try {
-        parsed = await response.json();
-      } catch {
+        parsed = await readBoundedJson(response, MAX_A2A_JSON_BYTES, `A2A "${method}" response from "${card.rpcUrl}"`);
+      } catch (err) {
+        if (err instanceof BridgeError) throw err;
         if (!response.ok) {
           throw new BridgeError(
             "TARGET_UNAVAILABLE",
@@ -917,18 +991,55 @@ export class A2AClient {
     const artifactChunks = new Map<string, string>();
     const verifiedArtifacts: A2AVerifiedArtifactRecord[] = [];
 
+    let totalArtifactChars = 0;
+
     const recordArtifact = (artifact: Record<string, unknown>, append?: boolean) => {
       const artId = readString(artifact, "artifactId") ?? readString(artifact, "name") ?? `art_${artifactOrder.length}`;
       const text = extractPartsText(artifact.parts ?? artifact.content);
       if (text) {
         if (!artifactChunks.has(artId)) {
+          if (artifactOrder.length >= MAX_A2A_ARTIFACTS) {
+            throw new BridgeError(
+              "CONTRACT_VIOLATION",
+              `A2A SSE stream exceeded maximum retained artifacts (${MAX_A2A_ARTIFACTS}).`,
+            );
+          }
+          if (
+            text.length > MAX_A2A_ARTIFACT_TEXT_CHARS ||
+            totalArtifactChars + text.length > MAX_A2A_TOTAL_ARTIFACT_TEXT_CHARS
+          ) {
+            throw new BridgeError(
+              "CONTRACT_VIOLATION",
+              `A2A SSE stream exceeded maximum retained artifact text size (${MAX_A2A_TOTAL_ARTIFACT_TEXT_CHARS} chars).`,
+            );
+          }
           artifactOrder.push(artId);
           artifactChunks.set(artId, text);
+          totalArtifactChars += text.length;
         } else {
-          artifactChunks.set(artId, append ? `${artifactChunks.get(artId) ?? ""}${text}` : text);
+          const prev = artifactChunks.get(artId) ?? "";
+          const next = append ? `${prev}${text}` : text;
+          const nextTotal = totalArtifactChars - prev.length + next.length;
+          if (
+            next.length > MAX_A2A_ARTIFACT_TEXT_CHARS ||
+            nextTotal > MAX_A2A_TOTAL_ARTIFACT_TEXT_CHARS
+          ) {
+            throw new BridgeError(
+              "CONTRACT_VIOLATION",
+              `A2A SSE stream exceeded maximum retained artifact text size (${MAX_A2A_TOTAL_ARTIFACT_TEXT_CHARS} chars).`,
+            );
+          }
+          artifactChunks.set(artId, next);
+          totalArtifactChars = nextTotal;
         }
       }
       for (const va of extractVerifiedArtifactsFromList([artifact])) {
+        if (verifiedArtifacts.length >= MAX_A2A_VERIFIED_ARTIFACTS) {
+          throw new BridgeError(
+            "CONTRACT_VIOLATION",
+            `A2A SSE stream exceeded maximum verified artifact metadata records (${MAX_A2A_VERIFIED_ARTIFACTS}).`,
+          );
+        }
         verifiedArtifacts.push(va);
       }
     };
@@ -1035,12 +1146,30 @@ export class A2AClient {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let totalStreamBytes = 0;
     let terminalReached = false;
     try {
       while (!terminalReached) {
         const { value, done } = await reader.read();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+        if (value) {
+          totalStreamBytes += value.byteLength;
+          if (totalStreamBytes > MAX_A2A_SSE_TOTAL_BYTES) {
+            controller.abort();
+            throw new BridgeError(
+              "CONTRACT_VIOLATION",
+              `A2A SSE stream "${method}" exceeded maximum total size (${MAX_A2A_SSE_TOTAL_BYTES} bytes).`,
+            );
+          }
+          buffer += decoder.decode(value, { stream: true });
+          if (Buffer.byteLength(buffer, "utf8") > MAX_A2A_SSE_FRAME_BYTES) {
+            controller.abort();
+            throw new BridgeError(
+              "CONTRACT_VIOLATION",
+              `A2A SSE stream "${method}" exceeded maximum frame size (${MAX_A2A_SSE_FRAME_BYTES} bytes) without delimiter.`,
+            );
+          }
+        }
         for (;;) {
           const match = /\r?\n\r?\n/.exec(buffer);
           if (!match) break;
