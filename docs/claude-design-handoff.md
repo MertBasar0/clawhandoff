@@ -108,8 +108,10 @@ Every Claude Desktop Code tab carries the deferred `mcp__claude-artifacts__*` to
 
 1. Injects the official Design container bootstrap instructions (`ToolSearch` + `mcp__claude-artifacts__create_from_type` with slug `bcd2878f-a88d-4094-a616-8e39d8a5fd8a`) into the compiled handoff prompt.
 2. Verifies same-turn tool-result evidence under `milestones.designCanvas` (`containerCreated`, `filesPublished`, `artifactSlug`, `artifactUrl`, `version`, `publishedFilesCount`, `createToolUseId`, `publishToolUseId`).
-3. Detects when the target chat pauses on an interactive Claude Desktop MCP tool permission prompt (`pendingApprovalToolName`, `missingEvidence: ["awaiting_desktop_mcp_tool_permission"]`) and guides the operator to approve / "Always allow" in that chat tab and re-attach without resending.
+3. Detects when the target chat pauses on an interactive Claude Desktop MCP tool permission prompt (`pendingApprovalToolName`, `missingEvidence: ["awaiting_desktop_mcp_tool_permission"]`) or any generic tool approval prompt (`pendingToolApproval`, `missingEvidence: ["awaiting_desktop_tool_permission:<toolName>"]`, projected into `observed.deliveryDiagnosis.category = "permission"`) and guides the operator to approve/deny in that chat tab and re-attach without resending.
 4. Treats a verified same-turn `mcp__claude-artifacts__publish_files` or `mcp__claude-artifacts__edit_version` result on the Design Canvas as concrete `designStarted` evidence (`basis: "canvas_output"`), while an empty `create_from_type` scaffold call alone does not inflate `designStarted`.
+
+> **Need fresh multi-turn autonomous Claude Code sessions without Desktop popups?** Use [`transport: "claude-cli"`](claude-cli-transport.md) instead of `transport: "desktop"`. Note that `mcp__claude-artifacts__*` (Design Canvas) tools are host-bound to Claude Desktop and are only available inside open Claude Desktop Code tabs.
 
 ## Idempotency & Contract Equality
 
