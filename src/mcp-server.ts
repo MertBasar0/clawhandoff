@@ -116,7 +116,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
     {
       title: "Bridge Preflight Check",
       description:
-        "Checks the configured target (OpenClaw Gateway, browser chat, A2A Agent Card, local Codex app-server, ACP agent, acpx shared runtime, native Claude CLI, or Claude Desktop Code) and optional rival PR warnings. Inspect targetHealthy/authReady (and browserReady for browser targets or agentCard for A2A targets).",
+        "Checks the configured target (OpenClaw Gateway, browser chat, A2A Agent Card, local Codex app-server, ACP agent, acpx shared runtime, native Claude CLI, or Claude Desktop Code) and optional rival PR warnings. Inspect targetHealthy/authReady (plus browserReady for browser targets, agentCard for A2A targets, or desktopReadiness for Claude Desktop targets).",
       inputSchema: PreflightInputSchema.shape,
     },
     async (args) => {

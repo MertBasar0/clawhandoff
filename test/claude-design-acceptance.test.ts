@@ -2359,3 +2359,90 @@ test("claude desktop default-mode chat waiting on generic tool approval surfaces
     lab.cleanup();
   }
 });
+
+test("claude desktop preflight reports live/dormant state, permissionMode, inboundPolicy, and zero-touch Design Canvas readiness", async () => {
+  // 1. Live idle default-mode tabs -> targetHealthy: true, but zeroTouchDesignCanvasReadyCount: 0 with Bypass guidance
+  const defaultLab = createDesignLab({ chatAPermissionMode: "acceptEdits" });
+  try {
+    const svc = new BridgeService(defaultLab.config);
+    try {
+      const pf = await svc.preflight({ targetId: "claude-design" });
+      assert.equal(pf.targetHealthy, true);
+      assert.equal(pf.authReady, true);
+      assert.equal(pf.desktopReadiness?.allowlistedCount, 2);
+      assert.equal(pf.desktopReadiness?.liveIdleCount, 2);
+      assert.equal(pf.desktopReadiness?.sendReadyCount, 2);
+      assert.equal(pf.desktopReadiness?.zeroTouchDesignCanvasReadyCount, 0);
+      const chatA = pf.desktopReadiness?.sessions.find((s) => s.sessionId === defaultLab.chatA.desktopSessionId);
+      assert.equal(chatA?.permissionMode, "acceptEdits");
+      assert.equal(chatA?.zeroTouchDesignCanvasReady, false);
+      assert.match(pf.remediation ?? "", /Bypass permissions/i);
+    } finally {
+      await svc.close();
+    }
+  } finally {
+    defaultLab.cleanup();
+  }
+
+  // 2. Live idle bypassPermissions tab -> zeroTouchDesignCanvasReadyCount: 1 and no remediation
+  const bypassLab = createDesignLab({ chatAPermissionMode: "bypassPermissions" });
+  try {
+    const svc = new BridgeService(bypassLab.config);
+    try {
+      const pf = await svc.preflight({ targetId: "claude-design" });
+      assert.equal(pf.targetHealthy, true);
+      assert.equal(pf.desktopReadiness?.zeroTouchDesignCanvasReadyCount, 1);
+      const chatA = pf.desktopReadiness?.sessions.find((s) => s.sessionId === bypassLab.chatA.desktopSessionId);
+      assert.equal(chatA?.permissionMode, "bypassPermissions");
+      assert.equal(chatA?.zeroTouchDesignCanvasReady, true);
+      assert.equal(pf.remediation, undefined);
+    } finally {
+      await svc.close();
+    }
+  } finally {
+    bypassLab.cleanup();
+  }
+
+  // 3. Live idle bypassPermissions tab with inboundPolicy: "hold" -> NOT zero-touch ready
+  const holdLab = createDesignLab({ chatAPermissionMode: "bypassPermissions", chatAInboundPolicy: "hold" });
+  try {
+    const svc = new BridgeService(holdLab.config);
+    try {
+      const pf = await svc.preflight({ targetId: "claude-design" });
+      assert.equal(pf.targetHealthy, true);
+      assert.equal(pf.desktopReadiness?.zeroTouchDesignCanvasReadyCount, 0);
+      const chatA = pf.desktopReadiness?.sessions.find((s) => s.sessionId === holdLab.chatA.desktopSessionId);
+      assert.equal(chatA?.inboundPolicy, "hold");
+      assert.equal(chatA?.zeroTouchDesignCanvasReady, false);
+      assert.match(pf.remediation ?? "", /inboundPolicy=hold/);
+    } finally {
+      await svc.close();
+    }
+  } finally {
+    holdLab.cleanup();
+  }
+
+  // 4. All allowlisted tabs offline/dormant (no live claude agents peer) -> targetHealthy: false + wake-up remediation
+  const dormantLab = createDesignLab({ chatAPermissionMode: "bypassPermissions" });
+  try {
+    const state = dormantLab.readFakeState();
+    state.agents = [];
+    writeFileSync(dormantLab.stateFile, JSON.stringify(state, null, 2));
+
+    const svc = new BridgeService(dormantLab.config);
+    try {
+      const pf = await svc.preflight({ targetId: "claude-design" });
+      assert.equal(pf.targetHealthy, false);
+      assert.equal(pf.authReady, false);
+      assert.equal(pf.desktopReadiness?.allowlistedCount, 2);
+      assert.equal(pf.desktopReadiness?.liveIdleCount, 0);
+      assert.equal(pf.desktopReadiness?.sendReadyCount, 0);
+      assert.equal(pf.desktopReadiness?.zeroTouchDesignCanvasReadyCount, 0);
+      assert.match(pf.remediation ?? "", /offline\/dormant|wake-up turn/i);
+    } finally {
+      await svc.close();
+    }
+  } finally {
+    dormantLab.cleanup();
+  }
+});

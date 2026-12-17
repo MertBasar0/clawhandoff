@@ -491,6 +491,26 @@ export interface RivalPrWarning {
   headRefName?: string;
 }
 
+export interface DesktopSessionReadiness {
+  sessionId: string;
+  title: string;
+  live: boolean;
+  liveStatus: "idle" | "busy" | "waiting" | "offline";
+  permissionMode: string;
+  inboundPolicy: "accept" | "hold" | "refuse" | "unset";
+  canSend: boolean;
+  zeroTouchDesignCanvasReady: boolean;
+  sendBlockedReason?: string;
+}
+
+export interface DesktopPreflightSummary {
+  allowlistedCount: number;
+  liveIdleCount: number;
+  sendReadyCount: number;
+  zeroTouchDesignCanvasReadyCount: number;
+  sessions: DesktopSessionReadiness[];
+}
+
 export interface PreflightResult {
   targetId: string;
   transport?: TargetTransport;
@@ -510,6 +530,7 @@ export interface PreflightResult {
     extensions?: A2AExtensionDeclaration[];
     negotiatedExtensions?: string[];
   };
+  desktopReadiness?: DesktopPreflightSummary;
   rivalPullRequests: RivalPrWarning[];
   remediation?: string;
 }

@@ -43,7 +43,7 @@ Add a `claude-cli` target directly under `targets` in `bridge-config.json`:
 | **`desktop`** (`bridge_handoff_start_existing`) | Delegating into an already-open Claude Desktop Code tab, including **Design Canvas** (`designCanvas: true`) | Single-turn per `handoffId` | Uses the open Desktop tab's permission selector (surfaces pending tool approvals in `observed.deliveryDiagnosis`) | **Yes** (`mcp__claude-artifacts__*`) |
 | **`acp` / `acpx`** | Multi-harness ACP agents (`claude`, `codex`, `gemini`, `antigravity`, `cursor`, etc.) or Linux Bubblewrap `receiverWriteRoots` (`acp`) | Yes (unlimited) | ACP `permissionMode` (`approve-all` / `approve-reads` / `deny-all`) | **No** |
 
-### Optional two-phase handoff to Claude Desktop
+### Two-stage workflow with Claude Desktop Design Canvas
 
 Every settled `claude-cli` turn returns `observed.claudeCli`:
 
@@ -56,4 +56,5 @@ Every settled `claude-cli` turn returns `observed.claudeCli`:
 }
 ```
 
-`transport: "claude-cli"` never opens or focuses the Claude Desktop window on its own. If you later want to inspect the session visually in Claude Desktop — or follow up with an interactive **Design Canvas (`Yapılar -> Tasarım`)** turn — run `observed.claudeCli.desktopResumeCommand` to open it in Claude Desktop (checking Desktop's own permission selector), then delegate any Design Canvas follow-up via `bridge_handoff_start_existing(..., designCanvas: true)`.
+- **Recommended zero-touch Design Canvas workflow (persistent Desktop worker tab):** Keep one allowlisted Claude Desktop Code tab open, awakened (live `idle` peer), and set once to **Bypass permissions** in Desktop's selector. Verify readiness anytime via `bridge_preflight` (`desktopReadiness.zeroTouchDesignCanvasReadyCount > 0`). Then run Stage 1 (code, research, HTML/SVG drafts, tests) headlessly via `transport: "claude-cli"` and hand only the brief + produced local file paths to Stage 2 via `bridge_handoff_start_existing(..., designCanvas: true)` on that persistent `transport: "desktop"` target — zero per-task clicks or approval popups.
+- **Manual visual inspection (`desktopResumeCommand`):** `transport: "claude-cli"` never opens or focuses the Claude Desktop window on its own. Running `observed.claudeCli.desktopResumeCommand` imports the CLI transcript into Claude Desktop for human visual review, but Claude Desktop opens imported CLI tabs dormant (`query: null` until awakened by a Desktop turn) and downgrades `bypassPermissions` to `acceptEdits` — so prefer the persistent Desktop worker tab above for automated Design Canvas publication.

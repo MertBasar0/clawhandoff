@@ -135,6 +135,41 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
   ): Promise<PreflightResult> {
     const sessions = listClaudeDesktopSessions(target);
     const ready = sessions.filter((s) => s.canSend);
+    const readinessSessions = sessions.map((s) => ({
+      sessionId: s.sessionId,
+      title: s.title,
+      live: s.live,
+      liveStatus: s.liveStatus,
+      permissionMode: s.permissionMode,
+      inboundPolicy: s.inboundPolicy,
+      canSend: s.canSend,
+      zeroTouchDesignCanvasReady:
+        s.canSend &&
+        s.permissionMode === "bypassPermissions" &&
+        s.inboundPolicy !== "hold" &&
+        s.inboundPolicy !== "refuse",
+      ...(s.sendBlockedReason ? { sendBlockedReason: s.sendBlockedReason } : {}),
+    }));
+    const liveIdleCount = readinessSessions.filter((s) => s.live && s.liveStatus === "idle").length;
+    const zeroTouchCount = readinessSessions.filter((s) => s.zeroTouchDesignCanvasReady).length;
+
+    let remediation: string | undefined;
+    if (sessions.length === 0) {
+      remediation = "No allowlisted Claude Desktop Code sessions were found in sessionDirectory.";
+    } else if (ready.length === 0) {
+      const dormantHint = readinessSessions.some((s) => !s.live)
+        ? " If a tab is offline/dormant, open it in Claude Desktop and send one wake-up turn so it registers as a live idle peer."
+        : "";
+      remediation =
+        `Allowlisted sessions found (${sessions.length}), but none are ready to send: ` +
+        `${readinessSessions.map((s) => `${s.title} (${s.liveStatus}, permissionMode=${s.permissionMode}): ${s.sendBlockedReason ?? "not ready"}`).join("; ")}.${dormantHint}`;
+    } else if (zeroTouchCount === 0) {
+      remediation =
+        `Send-ready Claude Desktop session(s) found (${ready.length}), but none are zero-touch Design Canvas ready (bypassPermissions + non-held inbound policy): ` +
+        `${readinessSessions.filter((s) => s.canSend).map((s) => `${s.title} (permissionMode=${s.permissionMode}, inboundPolicy=${s.inboundPolicy})`).join("; ")}. ` +
+        `Switch the dedicated Design Worker tab's permission selector in Claude Desktop to "Bypass permissions" (and ensure inbound peer messages are not held) to run Design Canvas handoffs without interactive approval prompts.`;
+    }
+
     return {
       targetId: params.targetId,
       transport: "desktop",
@@ -143,15 +178,15 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
       authReady: ready.length > 0,
       agentFound: sessions.length > 0,
       availableAgentIds: sessions.map((s) => `${s.title} (${s.sessionId})`),
+      desktopReadiness: {
+        allowlistedCount: sessions.length,
+        liveIdleCount,
+        sendReadyCount: ready.length,
+        zeroTouchDesignCanvasReadyCount: zeroTouchCount,
+        sessions: readinessSessions,
+      },
       rivalPullRequests: await ctx.githubReconciler.findRivalPullRequests(params),
-      ...(ready.length === 0
-        ? {
-            remediation:
-              sessions.length === 0
-                ? "No allowlisted Claude Desktop Code sessions were found in sessionDirectory."
-                : `Allowlisted sessions found (${sessions.length}), but none are ready to send: ${sessions.map((s) => `${s.title}: ${s.sendBlockedReason ?? "not ready"}`).join("; ")}`,
-          }
-        : {}),
+      ...(remediation ? { remediation } : {}),
     };
   }
 

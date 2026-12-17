@@ -31,21 +31,29 @@ Add a `desktop` (`provider: "claude"`) target to your bridge JSON config:
 
 ## MCP Workflow
 
-1. Discover allowlisted open chats and verify unique title, full `sessionId`/`cliSessionId`, workspace `cwd`, `permissionMode`, and `canSend`:
+1. Check readiness with `bridge_preflight` (`desktopReadiness` reports `allowlistedCount`, `liveIdleCount`, `sendReadyCount`, `zeroTouchDesignCanvasReadyCount`, and per-session `liveStatus`, `permissionMode`, `inboundPolicy`, and `zeroTouchDesignCanvasReady`):
+   ```json
+   {
+     "tool": "bridge_preflight",
+     "arguments": { "targetId": "claude-design" }
+   }
+   ```
+   For zero-touch **Design Canvas** handoffs (including Stage 2 after headless `transport: "claude-cli"` work), keep one dedicated allowlisted Claude Desktop Code tab awakened (live `idle` peer) with its Desktop permission selector set to **Bypass permissions** so `desktopReadiness.zeroTouchDesignCanvasReadyCount >= 1`.
+2. Discover allowlisted open chats and verify unique title, full `sessionId`/`cliSessionId`, workspace `cwd`, `permissionMode`, and `canSend`:
    ```json
    {
      "tool": "bridge_sessions_list",
      "arguments": { "targetId": "claude-design" }
    }
    ```
-2. Optional single-chat inspection (fails closed if a title collides):
+3. Optional single-chat inspection (fails closed if a title collides):
    ```json
    {
      "tool": "bridge_session_read",
      "arguments": { "targetId": "claude-design", "title": "My Design Chat" }
    }
    ```
-3. Start the durable design handoff (verifies full ID, title uniqueness, expected workspace, and live idle state immediately before sending once):
+4. Start the durable design handoff (verifies full ID, title uniqueness, expected workspace, and live idle state immediately before sending once):
    ```json
    {
      "tool": "bridge_handoff_start_existing",
@@ -82,7 +90,7 @@ Add a `desktop` (`provider: "claude"`) target to your bridge JSON config:
      }
    }
    ```
-4. Re-attach at any time (including from a restarted process) without resending:
+5. Re-attach at any time (including from a restarted process) without resending:
    ```json
    {
      "tool": "bridge_handoff_attach",
