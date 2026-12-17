@@ -1,6 +1,6 @@
 {
   "name": "@mertbasar0/clawhandoff",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Universal local-first MCP bridge for verified multi-agent handoffs across OpenClaw (Gateway & Browser), Agent2Agent (A2A), Codex app-server, ACP, optional acpx shared runtime, native Claude Code CLI (claude-cli), and existing Claude Desktop Code/Design with crash-safe SQLite reconciliation and checkout-free Git/PR gating.",
   "keywords": [
     "mcp",

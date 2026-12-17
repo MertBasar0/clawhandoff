@@ -40,7 +40,7 @@ skills:
   - path: workspace/skills/autonomous-handoff
 plugins:
   - ref: "@mertbasar0/clawhandoff"
-    version: "0.5.0"
+    version: "0.5.1"
 ---
 
 # Handoff Coordinator
