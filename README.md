@@ -2,7 +2,7 @@
 
 `clawhandoff` connects a local assistant (Claude Code, Codex, Gemini CLI, Cursor, Copilot, OpenClaw, or any MCP client) to specialist coding and design agents over **OpenClaw Browser**, **OpenClaw Gateway**, **Agent2Agent (`a2a`)**, **Codex (`codex app-server --stdio`)**, **Agent Client Protocol (`acp`)**, optional **`acpx` shared runtime (`acpx`)**, **native managed Claude Code CLI (`claude-cli`)**, or **existing Claude Desktop Code & Design Canvas (`desktop`)**. Suppose a remote Linux agent asks for a Windows test it cannot run, your local Claude Code hands an isolated implementation slice to Codex or an A2A service, or you delegate a layout brief into an open Claude Desktop Design tab: your primary assistant runs the local check, sends commit-bound evidence back into the same session, and verifies the reply. The bridge records each turn in SQLite and independently verifies Git commits, locked paths, design artifacts, and pull requests before publication.
 
-[Guided browser quickstart](docs/quickstart.md) · [Managed Claude CLI (`claude-cli`)](docs/claude-cli-transport.md) · [Claude Desktop Code & Design handoff](docs/claude-design-handoff.md) · [Receiver write scope](docs/receiver-write-scope.md) · [Claude receiver hook](docs/claude-receiver-hook.md) · [Architecture and protocol (RFC v0.2)](docs/RFC-v0.2.md) · [Local orchestrator skill](skills/autonomous-handoff/SKILL.md)
+[Guided browser quickstart](docs/quickstart.md) · [Managed Claude CLI (`claude-cli`)](docs/claude-cli-transport.md) · [Claude Desktop Code & Design handoff](docs/claude-design-handoff.md) · [Receiver write scope](docs/receiver-write-scope.md) · [Claude receiver hook](docs/claude-receiver-hook.md) · [Architecture and protocol (RFC v0.2)](docs/RFC-v0.2.md) · [Local orchestrator skill](skills/autonomous-handoff/SKILL.md) · [Releasing](docs/releasing.md)
 
 ## Where `clawhandoff` fits alongside `acpx` and `A2A`
 
@@ -41,6 +41,19 @@ openclaw agents add --template @mertbasar0/handoff-coordinator
 
 # Or install the standalone orchestrator skill
 clawhub install autonomous-handoff
+```
+
+## Install from npm (any MCP client)
+
+Use `@mertbasar0/clawhandoff` directly from npm with Claude Code, Codex, Cursor, Antigravity, Gemini CLI, or any stdio MCP client (Node.js 22.13+):
+
+```sh
+# Run on demand
+npx -y @mertbasar0/clawhandoff --config /path/to/bridge-config.json
+
+# Or install globally
+npm install -g @mertbasar0/clawhandoff
+clawhandoff --config /path/to/bridge-config.json
 ```
 
 ## Build from source
