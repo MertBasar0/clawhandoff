@@ -307,6 +307,16 @@ PR reconciliation requires an authenticated GitHub CLI (`gh`) with read access t
 
 To retry an existing-PR update, inspect the last publish turn's target tool result first. If OpenClaw rejected its request parameters before accepting publication, submit the correction in an evidence follow-up. When the same candidate is ready again, authorize it with `retryOfPublishTurnNumber` set to the rejected turn's `turnNumber`. The bridge checks that the settled turn recorded that validation error for the same ref, commit and tree and that GitHub still shows the expected pre-publish head.
 
+## Approve an exact artifact (opt-in)
+
+When a result must be checked byte for byte before it is used, such as a release note or a configuration file, use the artifact pipeline on a `claude-cli` target. Coding and pull request handoffs are unaffected.
+
+1. **Producer** (`mode: "produce_artifact"`): a session with read-only tools returns the artifact. The bridge records its SHA-256.
+2. **Toolless reviewer** (`mode: "review_artifact"`): a separate session, attested to have no tools, judges the same bytes against the same acceptance criteria. `REVISE` vetoes that digest permanently. The producer then returns a new artifact, for at most 3 review rounds by convention.
+3. **Approval gate** (`bridge_artifact_commit`): approves one digest. It either creates a new file under a directory from the `deliveryRoots` setting, never overwriting, or returns the approved bytes for a stated purpose (`sealed_only`).
+
+This brings the bridge to 15 MCP tools. See [docs/claude-cli-transport.md](docs/claude-cli-transport.md#artifact-approval-opt-in) for the contract, delivery rules and crash recovery.
+
 ## Test the loop locally
 
 `pnpm test` exercises the bridge against temporary Git repositories and simulated browser, Gateway and GitHub responses.
