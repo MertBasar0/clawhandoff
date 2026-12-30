@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isArtifactMode, isAttestedReviewPass } from "./artifact.js";
 import type {
   HandoffMode,
   LifecycleStatus,
@@ -28,6 +29,8 @@ export function evaluateOrchestratorDirective(params: {
   reported?: ReportedResult;
   evidenceSourceRefs?: readonly string[];
   observed: ObservedResult;
+  /** produce_artifact: the delivery contract requires an independent PASS. */
+  artifactReviewRequired?: boolean;
 }): DirectiveEvaluation {
   if (params.lifecycleStatus === "uncertain") {
     return {
@@ -64,6 +67,8 @@ export function evaluateOrchestratorDirective(params: {
       blockerFingerprint: params.priorBlockerFingerprint,
     };
   }
+
+  if (isArtifactMode(params.mode)) return evaluateArtifactDirective(params);
 
   if (params.observed.reconciledPrState === "uncertain_in_flight" &&
       (params.reported?.prUrl || params.publicationAttempted)) {
@@ -248,6 +253,60 @@ export function evaluateOrchestratorDirective(params: {
       reason: params.mode === "verify_only" && reported?.disposition === "completed" && !params.observed.reachableRefVerified
         ? "No reachable Git candidate was verified. Supply the pinned source or a reachable ref before claiming verification is complete."
         : "Target raised an objection, evidence request, or actionable blocker. Do NOT relay raw pushback to the user: verify against pinned local commits/tests, gather proof or apply bounded in-scope fix, and call bridge_handoff_continue on this same handoffId.",
+      remainingTurnBudget: null,
+    },
+    sameBlockerStreak,
+    blockerFingerprint,
+  };
+}
+
+/** Settled turns of the opt-in artifact modes. They never involve Git or a pull request. */
+function evaluateArtifactDirective(
+  params: Parameters<typeof evaluateOrchestratorDirective>[0],
+): DirectiveEvaluation {
+  const { reported, observed } = params;
+  const decide = (action: OrchestratorDirective["action"], reason: string): DirectiveEvaluation => ({
+    directive: { action, reason, remainingTurnBudget: null },
+    sameBlockerStreak: 0,
+    blockerFingerprint: undefined,
+  });
+
+  if (params.mode === "review_artifact") {
+    if (reported?.verdict === "REVISE") {
+      return decide("COMPLETE", "Independent review verdict: REVISE. This digest can no longer be committed. Send the defects in reported.blockers to the producer with bridge_handoff_continue, then review its new artifact in a new review_artifact handoff.");
+    }
+    if (isAttestedReviewPass(reported, observed)) {
+      return decide("COMPLETE", "Independent review verdict: PASS, from a session attested to have no tools. Pass this handoffId as reviewHandoffId to bridge_artifact_commit on the producer handoff.");
+    }
+    return decide("ESCALATE_TO_HUMAN", "The review returned no valid verdict. A PASS must be completed, without blockers and from an attested toolless session. Start a new review_artifact handoff or inspect the reply.");
+  }
+
+  if (observed.delivery?.kind === "sealed_only") {
+    return decide("COMPLETE", `The exact bytes with SHA-256 ${observed.delivery.sha256} are approved for: ${observed.delivery.purpose}. The bridge approved this use; it did not perform or observe any external side effect.`);
+  }
+  if (observed.delivery) {
+    return decide("COMPLETE", `The artifact with SHA-256 ${observed.delivery.sha256} was created at ${observed.delivery.resolvedPath ?? observed.delivery.path} and read back.`);
+  }
+  if (observed.artifact) {
+    const caveat = reported?.disposition === "completed"
+      ? ""
+      : ` The producer reported "${reported?.disposition ?? "nothing"}", so check reported.blockers first.`;
+    const gate = params.artifactReviewRequired
+      ? "Its contract requires an independent review: start a review_artifact handoff for this turn and digest, and call bridge_artifact_commit with its reviewHandoffId only after it returns PASS."
+      : "Its contract does not require a review. Check the artifact with bridge_handoff_inspect, then call bridge_artifact_commit with this turn and digest.";
+    return decide("AUTHORIZE_ARTIFACT_COMMIT", `Extracted an artifact of ${observed.artifact.bytes} bytes with SHA-256 ${observed.artifact.sha256}. ${gate}${caveat}`);
+  }
+
+  const blockerFingerprint = computeBlockerFingerprint(reported, observed, params.evidenceSourceRefs);
+  const sameBlockerStreak = !blockerFingerprint ? 0
+    : blockerFingerprint === params.priorBlockerFingerprint ? params.priorSameBlockerStreak + 1 : 1;
+  const stalled = sameBlockerStreak >= 2;
+  return {
+    directive: {
+      action: stalled ? "ESCALATE_TO_HUMAN" : "CONTINUE_AUTONOMOUSLY",
+      reason: stalled
+        ? "The producer failed to return a valid artifact for the same reason twice in a row. Inspect its replies before continuing."
+        : "The producer returned no valid artifact, so nothing can be committed. Address reported.blockers with bridge_handoff_continue on this handoffId.",
       remainingTurnBudget: null,
     },
     sameBlockerStreak,

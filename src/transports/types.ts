@@ -7,6 +7,7 @@ import type {
   BridgeTargetConfig,
   ClaudeCliObservedResult,
   DeliveryDiagnosis,
+  HandoffMode,
   HandoffResultEnvelopeV2,
   ObservedResult,
   OrchestratorAction,
@@ -71,7 +72,8 @@ export interface TransportHostContext {
 export interface TransportAdapter<TTarget extends BridgeTargetConfig = BridgeTargetConfig> {
   readonly transport: TargetTransport;
   readonly supportsLocalWorktree: boolean;
-  buildRemoteSessionKey(target: TTarget, handoffId: string): string;
+  /** `mode` lets a transport give the artifact modes their own route profile. */
+  buildRemoteSessionKey(target: TTarget, handoffId: string, mode?: HandoffMode): string;
   initialRemoteSessionUrl?(target: TTarget): string | undefined;
   matchesSession(session: SessionRecord, target: TTarget): boolean;
   preflight(

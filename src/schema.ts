@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { isArtifactMode } from "./artifact.js";
+import { DELIVERY_ROOT_ID, validateDeliveryPath } from "./file-delivery.js";
 import { BridgeError, type HandoffEnvelopeV2, type PublisherOwner } from "./types.js";
 
 const HEX_SHA_40 = /^[0-9a-fA-F]{40}$/;
@@ -9,6 +11,10 @@ const safeText = (min: number, max: number) =>
 export const Sha40Schema = z
   .string()
   .regex(HEX_SHA_40, "Must be a resolved 40-character hexadecimal Git SHA (not a moving branch or tag ref).");
+
+export const Sha256Schema = z
+  .string()
+  .regex(/^[0-9a-f]{64}$/, "Must be a 64-character lowercase hexadecimal SHA-256 digest.");
 
 const PULL_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/;
 
@@ -31,13 +37,40 @@ export function normalizeLockedPath(rawPath: string): string {
   return trimmed;
 }
 
+const ArtifactDeliverySchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("file"),
+    rootId: z.string().regex(DELIVERY_ROOT_ID),
+    path: safeText(1, 1_024).describe("New file to create, relative to the configured delivery root, with / separators. Its parent directory must exist."),
+    requireReview: z.boolean(),
+  }).strict(),
+  z.object({
+    kind: z.literal("sealed_only"),
+    purpose: safeText(1, 1_000).describe("What the approved bytes may be used for. The bridge approves the bytes; it does not perform the action."),
+    requireReview: z.boolean(),
+  }).strict(),
+]);
+
+const ArtifactReviewTargetSchema = z.object({
+  handoffId: safeText(1, 128),
+  turnId: safeText(1, 128),
+  artifactSha256: Sha256Schema,
+}).strict();
+
 export const HandoffEnvelopeV2Schema = z.object({
   schemaVersion: z.literal("0.2"),
   requestId: safeText(1, 128),
   workspaceId: safeText(1, 200),
   title: safeText(3, 160),
   outcome: safeText(10, 4_000),
-  mode: z.enum(["investigate", "implement", "verify_only", "publish_unchanged"]),
+  mode: z.enum([
+    "investigate",
+    "implement",
+    "verify_only",
+    "publish_unchanged",
+    "produce_artifact",
+    "review_artifact",
+  ]),
   publisherOwner: PublisherOwnerSchema.optional().describe(
     'Defaults to bridge defaultPublisherOwner ("remote_gated" unless configured otherwise). Use "none" when no PR is requested or "local" when local publication is explicitly requested.',
   ),
@@ -91,6 +124,8 @@ export const HandoffEnvelopeV2Schema = z.object({
     .default([]),
   nonBindingHints: z.array(safeText(1, 1_000)).max(20).optional(),
   acceptanceCriteria: z.array(safeText(1, 1_000)).min(1).max(30),
+  delivery: ArtifactDeliverySchema.optional().describe("Required for produce_artifact and forbidden for every other mode."),
+  reviewOf: ArtifactReviewTargetSchema.optional().describe("Required for review_artifact and forbidden for every other mode. Names the exact produced artifact to review."),
 });
 
 export function validateAndNormalizeEnvelope(
@@ -133,6 +168,41 @@ export function validateAndNormalizeEnvelope(
     throw new BridgeError(
       "INVALID_CONTRACT_CONFLICT",
       "allowManagedPublishStage cannot be enabled on initial handoff creation. Managed remote publishing is unlocked only in Stage 2 via bridge_handoff_continue(intent='authorize_publish') after Git object verification succeeds.",
+    );
+  }
+
+  if (Boolean(env.delivery) !== (env.mode === "produce_artifact")) {
+    throw new BridgeError(
+      "INVALID_CONTRACT_CONFLICT",
+      env.delivery ? `Mode "${env.mode}" forbids delivery.` : 'Mode "produce_artifact" requires delivery.',
+    );
+  }
+  if (Boolean(env.reviewOf) !== (env.mode === "review_artifact")) {
+    throw new BridgeError(
+      "INVALID_CONTRACT_CONFLICT",
+      env.reviewOf ? `Mode "${env.mode}" forbids reviewOf.` : 'Mode "review_artifact" requires reviewOf.',
+    );
+  }
+  if (
+    isArtifactMode(env.mode) &&
+    (publisherOwner !== "none" ||
+      env.requestedCapabilities.allowCodeEdit ||
+      env.requestedCapabilities.allowBranchPush ||
+      env.requestedCapabilities.receiverWriteRoots)
+  ) {
+    throw new BridgeError(
+      "INVALID_CONTRACT_CONFLICT",
+      `Mode "${env.mode}" requires publisherOwner "none", allowCodeEdit=false, allowBranchPush=false and no receiverWriteRoots.`,
+    );
+  }
+  if (env.delivery?.kind === "file") validateDeliveryPath(env.delivery.path);
+  if (
+    env.mode === "review_artifact" &&
+    (env.advisoryInstructions.length > 0 || env.priorEvidence.length > 0 || env.nonBindingHints?.length)
+  ) {
+    throw new BridgeError(
+      "INVALID_CONTRACT_CONFLICT",
+      "An independent review takes no advisoryInstructions, priorEvidence or nonBindingHints.",
     );
   }
 
@@ -334,6 +404,14 @@ export const ContinueHandoffInputSchema = z.object({
     .max(30)
     .optional(),
   waitBudgetMs: WaitBudgetMsSchema.optional(),
+});
+
+export const ArtifactCommitInputSchema = z.object({
+  handoffId: safeText(1, 128).describe("The produce_artifact handoff."),
+  expectedTurnId: safeText(1, 128).describe("The settled producer turn whose artifact is approved."),
+  expectedSha256: Sha256Schema.describe("observed.artifact.sha256 of that turn."),
+  reviewHandoffId: safeText(1, 128).optional()
+    .describe("A settled review_artifact handoff with verdict PASS for this exact turn and digest. Required when delivery.requireReview is true."),
 });
 
 export const VerifyGitInputSchema = z.object({

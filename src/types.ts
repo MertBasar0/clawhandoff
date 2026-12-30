@@ -17,6 +17,7 @@ export type BridgeErrorCode =
   | "PUBLISH_GATE_BLOCKED"
   | "GIT_VERIFICATION_FAILED"
   | "RECONCILIATION_UNCERTAIN"
+  | "ARTIFACT_DESTINATION_EXISTS"
   /** @deprecated Older bridges could emit this error when continuing a handoff. */
   | "AUTONOMOUS_BUDGET_EXHAUSTED";
 
@@ -36,7 +37,11 @@ export type HandoffMode =
   | "investigate"
   | "implement"
   | "verify_only"
-  | "publish_unchanged";
+  | "publish_unchanged"
+  /** Opt-in: return exact bytes for approval instead of editing files. */
+  | "produce_artifact"
+  /** Opt-in: judge a produced artifact in a session with no tools. */
+  | "review_artifact";
 
 export type PublisherOwner = "none" | "local" | "remote_gated";
 
@@ -47,7 +52,7 @@ export type LifecycleStatus =
   | "aborted"
   | "failed";
 
-export type TurnKind = "initial" | "continue" | "authorize_publish";
+export type TurnKind = "initial" | "continue" | "authorize_publish" | "commit_artifact";
 
 export type DispatchState =
   | "prepared"
@@ -233,6 +238,9 @@ export interface ClaudeCliObservedResult {
   verifiedInit: boolean;
   desktopResumeCommand: string;
   permissionDenials?: string[];
+  /** Artifact modes only: the exact tool set that `system/init` reported. */
+  tools?: string[];
+  toolsAttested?: boolean;
 }
 
 export interface ClaudeCliTargetConfig {
@@ -282,6 +290,19 @@ export interface BridgeConfig {
   defaultWaitBudgetMs?: number;
   /** @deprecated Accepted for compatibility; handoffs have no turn limit. */
   defaultMaxAutonomousTurns?: number | null;
+  /** Directories, by root ID, where approved artifacts may be created. Needed only for file delivery. */
+  deliveryRoots?: Record<string, string>;
+}
+
+export type ArtifactDeliveryContract =
+  | { kind: "file"; rootId: string; path: string; requireReview: boolean }
+  | { kind: "sealed_only"; purpose: string; requireReview: boolean };
+
+export interface ArtifactReviewTarget {
+  handoffId: string;
+  turnId: string;
+  /** 64 lowercase hexadecimal characters. */
+  artifactSha256: string;
 }
 
 export interface HandoffEnvelopeV2 {
@@ -321,6 +342,10 @@ export interface HandoffEnvelopeV2 {
   nonBindingHints?: string[];
   acceptanceCriteria: string[];
   claudeDesign?: ClaudeDesignContract;
+  /** Required for produce_artifact, forbidden otherwise. */
+  delivery?: ArtifactDeliveryContract;
+  /** Required for review_artifact, forbidden otherwise. */
+  reviewOf?: ArtifactReviewTarget;
 }
 
 export interface ReportedCheck {
@@ -343,7 +368,29 @@ export interface ReportedResult {
   summaryDelta: string;
   blockers: string[];
   claimedChecks: ReportedCheck[];
+  /** review_artifact only. Defects are listed in blockers. */
+  verdict?: "PASS" | "REVISE";
 }
+
+export type ArtifactDeliveryResult =
+  | {
+      kind: "file";
+      state: "committed" | "not_committed";
+      rootId: string;
+      path: string;
+      resolvedPath?: string;
+      sha256: string;
+      bytes: number;
+      replayed?: boolean;
+    }
+  | {
+      kind: "sealed_only";
+      state: "approved";
+      purpose: string;
+      sha256: string;
+      bytes: number;
+      replayed?: boolean;
+    };
 
 export interface ObservedResult {
   /** Observation could not be performed; the attempt is not evidence about the candidate. */
@@ -366,6 +413,9 @@ export interface ObservedResult {
   claudeCli?: ClaudeCliObservedResult;
   a2a?: A2AObservedExtensionResult;
   deliveryDiagnosis?: DeliveryDiagnosis;
+  /** The exact bytes the bridge extracted from a produce_artifact reply. */
+  artifact?: { sha256: string; bytes: number };
+  delivery?: ArtifactDeliveryResult;
 }
 
 export type OrchestratorAction =
@@ -374,6 +424,7 @@ export type OrchestratorAction =
   | "CONTINUE_AUTONOMOUSLY"
   | "AUTHORIZE_REMOTE_PUBLISH"
   | "PUBLISH_LOCALLY"
+  | "AUTHORIZE_ARTIFACT_COMMIT"
   | "ESCALATE_TO_HUMAN"
   /** The browser cannot reach the chat. A person restores it, then attaches again. Nothing is resent. */
   | "RESTORE_BROWSER";
@@ -397,6 +448,8 @@ export interface HandoffResultEnvelopeV2 {
   turnId: string;
   dispatchState: DispatchState;
   rawReplyText?: string;
+  /** Exact artifact body, on inspect and on sealed_only commit receipts. */
+  artifactText?: string;
   verificationPending: boolean;
   verificationError?: string;
   runId: string;

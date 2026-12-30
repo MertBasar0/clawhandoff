@@ -4,6 +4,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { join, parse, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { isArtifactMode, MAX_ARTIFACT_REPLY_BYTES, type ArtifactMode } from "../artifact.js";
 import {
   parseClaudeCliWorkerSpec,
   type ClaudeCliWorkerSpec,
@@ -14,6 +15,7 @@ import {
   type ClaudeCliPermissionMode,
   type ClaudeCliTargetConfig,
   type DeliveryDiagnosis,
+  type HandoffMode,
   type HandoffResultEnvelopeV2,
   type PreflightResult,
   type SessionRecord,
@@ -22,7 +24,10 @@ import {
 import { buildUncertainObserved, type TransportAdapter, type TransportHostContext } from "./types.js";
 
 const DEFAULT_CLAUDE_CLI_TOOLS = ["Read", "Glob", "Grep", "Edit", "Write"];
+const PRODUCER_TOOLS = new Set(["Read", "Glob", "Grep"]);
 const DEFAULT_STALE_HEARTBEAT_MS = 60_000;
+// A live worker writes a heartbeat every 250 ms.
+const DEAD_WORKER_GRACE_MS = 2_000;
 const WORKER_MODULE_PATH = fileURLToPath(new URL("../claude-cli-worker.js", import.meta.url));
 const SESSION_KEY_RE = /^claude-cli:([^:]+):([a-f0-9]{16}):(bypassPermissions|acceptEdits)#(.+)$/;
 
@@ -41,14 +46,33 @@ function safeRealpathOrResolve(path: string): string {
 }
 
 function normalizeTools(tools?: readonly string[]): string[] {
-  return tools && tools.length > 0 ? [...tools] : [...DEFAULT_CLAUDE_CLI_TOOLS];
+  return [...(tools ?? DEFAULT_CLAUDE_CLI_TOOLS)];
+}
+
+/** The exact tools of an artifact mode. Refuses a target whose isolation flags are switched off. */
+function artifactModeTools(target: ClaudeCliTargetConfig, mode: ArtifactMode): string[] {
+  if (target.safeMode === false || target.strictMcpConfig === false || target.disableSlashCommands === false) {
+    throw new BridgeError(
+      "INVALID_CONTRACT_CONFLICT",
+      `Mode "${mode}" requires safeMode, strictMcpConfig and disableSlashCommands on target "${target.targetId}".`,
+    );
+  }
+  if (mode === "review_artifact") return [];
+  const tools = [...new Set(normalizeTools(target.tools))].filter((tool) => PRODUCER_TOOLS.has(tool));
+  if (tools.length === 0) {
+    throw new BridgeError(
+      "INVALID_CONTRACT_CONFLICT",
+      `Mode "produce_artifact" needs at least one of Read, Glob or Grep in the tools of target "${target.targetId}".`,
+    );
+  }
+  return tools;
 }
 
 function effectivePermissionMode(target: ClaudeCliTargetConfig): ClaudeCliPermissionMode {
   return target.permissionMode ?? "bypassPermissions";
 }
 
-function computeBaseProfileHash(target: ClaudeCliTargetConfig): string {
+function computeBaseProfileHash(target: ClaudeCliTargetConfig, mode?: HandoffMode): string {
   const payload = [
     safeRealpathOrResolve(target.executable),
     target.executableArgs ?? [],
@@ -57,6 +81,8 @@ function computeBaseProfileHash(target: ClaudeCliTargetConfig): string {
     target.safeMode ?? true,
     target.strictMcpConfig ?? true,
     target.disableSlashCommands ?? true,
+    // Other modes keep their original hash, so handoffs from earlier releases still match.
+    ...(isArtifactMode(mode) ? [mode, artifactModeTools(target, mode)] : []),
   ];
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 16);
 }
@@ -83,6 +109,7 @@ function buildObservedMeta(
   permissionMode: ClaudeCliPermissionMode,
   verifiedInit: boolean,
   permissionDenials?: string[],
+  attestedTools?: string[],
 ): ClaudeCliObservedResult {
   return {
     cliSessionId,
@@ -90,7 +117,18 @@ function buildObservedMeta(
     verifiedInit,
     desktopResumeCommand: buildDesktopResumeCommand(cliSessionId),
     ...(permissionDenials && permissionDenials.length > 0 ? { permissionDenials } : {}),
+    ...(attestedTools ? { tools: attestedTools, toolsAttested: true } : {}),
   };
+}
+
+/** True only when the OS says the process does not exist. EPERM means it is alive. */
+function isDead(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ESRCH";
+  }
 }
 
 function classifyFailureDiagnosis(
@@ -98,14 +136,14 @@ function classifyFailureDiagnosis(
   verifiedInit: boolean,
   permissionDenials?: string[],
 ): DeliveryDiagnosis {
-  if (!verifiedInit && /session id|permission mode/i.test(errorText)) {
+  if (!verifiedInit && /session id|permission mode|tools attestation/i.test(errorText)) {
     return {
       phase: "in_flight",
       sent: "yes",
       category: "contract",
       retrySafe: false,
       summary: errorText,
-      remediation: "Verify the configured Claude CLI version and permissionMode before starting a new handoff.",
+      remediation: "Verify the configured Claude CLI version, permissionMode and tools before starting a new handoff.",
     };
   }
   if (permissionDenials && permissionDenials.length > 0) {
@@ -211,10 +249,9 @@ export class ClaudeCliTransportAdapter implements TransportAdapter<ClaudeCliTarg
     this.launchWorker = launchWorker;
   }
 
-  buildRemoteSessionKey(target: ClaudeCliTargetConfig, handoffId: string): string {
-    const hash = computeBaseProfileHash(target);
-    const mode = effectivePermissionMode(target);
-    return `claude-cli:${target.targetId}:${hash}:${mode}#${handoffId}`;
+  buildRemoteSessionKey(target: ClaudeCliTargetConfig, handoffId: string, mode?: HandoffMode): string {
+    const hash = computeBaseProfileHash(target, mode);
+    return `claude-cli:${target.targetId}:${hash}:${effectivePermissionMode(target)}#${handoffId}`;
   }
 
   matchesSession(session: SessionRecord, target: ClaudeCliTargetConfig): boolean {
@@ -223,7 +260,7 @@ export class ClaudeCliTransportAdapter implements TransportAdapter<ClaudeCliTarg
     if (parsed.targetId !== target.targetId || parsed.handoffId !== session.handoffId) {
       return false;
     }
-    if (parsed.profileHash !== computeBaseProfileHash(target)) {
+    if (parsed.profileHash !== computeBaseProfileHash(target, session.mode)) {
       return false;
     }
     // Preserve pinned permission mode semantics: an older acceptEdits job remains resumable
@@ -291,7 +328,7 @@ export class ClaudeCliTransportAdapter implements TransportAdapter<ClaudeCliTarg
     const parsedKey = parseSessionKey(session.remoteSessionKey);
     const pinnedMode: ClaudeCliPermissionMode = parsedKey?.pinnedMode ?? effectivePermissionMode(target);
     const remoteSessionKey =
-      session.remoteSessionKey ?? this.buildRemoteSessionKey(target, session.handoffId);
+      session.remoteSessionKey ?? this.buildRemoteSessionKey(target, session.handoffId, session.mode);
     const staleHeartbeatMs = target.staleHeartbeatMs ?? DEFAULT_STALE_HEARTBEAT_MS;
     const deadline = Date.now() + waitBudgetMs;
 
@@ -337,7 +374,13 @@ export class ClaudeCliTransportAdapter implements TransportAdapter<ClaudeCliTarg
         ...(target.executableArgs ? { executableArgs: [...target.executableArgs] } : {}),
         cwd,
         permissionMode: pinnedMode,
-        tools: normalizeTools(target.tools),
+        ...(isArtifactMode(session.mode)
+          ? {
+              tools: artifactModeTools(target, session.mode),
+              attestTools: true,
+              maxReplyBytes: MAX_ARTIFACT_REPLY_BYTES,
+            }
+          : { tools: normalizeTools(target.tools) }),
         ...(target.model ? { model: target.model } : {}),
         ...(target.effort ? { effort: target.effort } : {}),
         safeMode: target.safeMode ?? true,
@@ -435,6 +478,7 @@ export class ClaudeCliTransportAdapter implements TransportAdapter<ClaudeCliTarg
             effectiveMode,
             spec.verifiedInit === true,
             spec.permissionDenials,
+            spec.toolsAttested ? spec.tools : undefined,
           ),
         });
       }
@@ -450,6 +494,7 @@ export class ClaudeCliTransportAdapter implements TransportAdapter<ClaudeCliTarg
             effectiveMode,
             spec.verifiedInit === true,
             spec.permissionDenials,
+            spec.toolsAttested ? spec.tools : undefined,
           ),
           deliveryDiagnosis: classifyFailureDiagnosis(
             errMsg,
@@ -473,9 +518,26 @@ export class ClaudeCliTransportAdapter implements TransportAdapter<ClaudeCliTarg
         );
       }
 
-      if (Date.now() - spec.heartbeatAt > staleHeartbeatMs) {
-        const errorText =
-          "Claude CLI detached worker heartbeat went stale; refusing automatic replay. Inspect local state or re-attach if the worker recovers.";
+      const heartbeatAge = Date.now() - spec.heartbeatAt;
+      let workerDead = false;
+      if (
+        spec.workerStatus === "running" &&
+        spec.workerPid &&
+        spec.childPid &&
+        heartbeatAge > DEAD_WORKER_GRACE_MS &&
+        isDead(spec.workerPid) &&
+        isDead(spec.childPid)
+      ) {
+        // The worker may have saved its result and exited since this turn was read.
+        const fresh = parseClaudeCliWorkerSpec(ctx.requireLatestTurn(session.handoffId).createParamsJson);
+        if (fresh?.workerStatus !== "running") continue;
+        workerDead = true;
+      }
+
+      if (workerDead || heartbeatAge > staleHeartbeatMs) {
+        const errorText = workerDead
+          ? "Claude CLI detached worker and its Claude process both exited without recording a result; refusing automatic replay."
+          : "Claude CLI detached worker heartbeat went stale; refusing automatic replay. Inspect local state or re-attach if the worker recovers.";
         ctx.store.markTurnUncertain({
           handoffId: activeSession.handoffId,
           turnId: activeTurn.turnId,
@@ -483,7 +545,7 @@ export class ClaudeCliTransportAdapter implements TransportAdapter<ClaudeCliTarg
           observed: buildUncertainObserved(ctx, activeSession.handoffId, errorText, {
             phase: "in_flight",
             sent: "unknown",
-            category: "timeout",
+            category: workerDead ? "provider_error" : "timeout",
             retrySafe: false,
             summary: errorText,
             remediation: `Inspect workspace and session (${buildDesktopResumeCommand(cliSessionId)}), then call bridge_handoff_reconcile if no worker is running.`,

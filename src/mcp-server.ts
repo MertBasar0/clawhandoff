@@ -3,6 +3,7 @@ import { z } from "zod";
 import { BridgeService } from "./bridge-service.js";
 import {
   AbortHandoffInputSchema,
+  ArtifactCommitInputSchema,
   AttachHandoffInputSchema,
   ContinueHandoffInputSchema,
   InspectHandoffInputSchema,
@@ -102,6 +103,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
               "   - `POLL_ATTACH`: call `bridge_handoff_attach` (do not start a second session).",
               "   - `CONTINUE_AUTONOMOUSLY`: inspect `reported.blockers` against local commits, builds, and tests. If the objection is a false premise or already satisfied, cite commit-bound proof via `bridge_handoff_continue`. If a genuine in-scope gap exists, fix/test locally (passing `updatedLocalRepoPath` if a worktree was created mid-handoff), push the updated ref, and call `bridge_handoff_continue` without pausing to ask the human.",
               "   - `AUTHORIZE_REMOTE_PUBLISH`: `observed` Git verification passed; call `bridge_handoff_continue(intent='authorize_publish')` to unlock Stage-2 managed PR creation for the exact verified commit.",
+              "   - `AUTHORIZE_ARTIFACT_COMMIT` (`produce_artifact` handoffs): if `reason` says a review is required, first start a `review_artifact` handoff with `reviewOf` set to this turn and digest and the same `outcome` and `acceptanceCriteria`. On `REVISE`, send the defects back with `bridge_handoff_continue` and review the new artifact (at most 3 rounds, then ask the user). On `PASS`, call `bridge_artifact_commit`.",
               "   - `COMPLETE`: present the result and distinguish observed facts from reported checks. `PUBLISH_LOCALLY`: the authorized local owner acts on the exact verified commit. `ESCALATE_TO_HUMAN`: report the specific unresolved decision or blocker.",
               "   - `RESTORE_BROWSER` (browser targets): relay the concrete step in `reason` (for example restarting Chrome) to the user, then call `bridge_handoff_attach` again. Nothing is resent. `orchestratorDirective.condition` names the browser state.",
             ].join("\n"),
@@ -133,12 +135,12 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
     {
       title: "Start Durable Agent Handoff",
       description:
-        "Stores the handoff before sending to an OpenClaw Gateway, browser chat, A2A endpoint, Codex app-server, ACP agent, acpx shared runtime, or native Claude Code CLI (`claude-cli`). `envelope.publisherOwner` defaults to `remote_gated` (or configured `defaultPublisherOwner`) unless overridden. Gateway/Codex/ACP/acpx/claude-cli targets support optional isolated `worktreeName`. Observes up to waitBudgetMs and returns `orchestratorDirective` separating `reported` claims from `observed` Git/PR facts.",
+        "Stores the handoff before sending to an OpenClaw Gateway, browser chat, A2A endpoint, Codex app-server, ACP agent, acpx shared runtime, or native Claude Code CLI (`claude-cli`). `envelope.publisherOwner` defaults to `remote_gated` (or configured `defaultPublisherOwner`) unless overridden. Gateway/Codex/ACP/acpx/claude-cli targets support optional isolated `worktreeName`. Observes up to waitBudgetMs and returns `orchestratorDirective` separating `reported` claims from `observed` Git/PR facts. The opt-in modes `produce_artifact` and `review_artifact` (claude-cli only) return an exact artifact for `bridge_artifact_commit` instead of editing files.",
       inputSchema: StartHandoffInputSchema.shape,
     },
     async (args) => {
       try {
-        return formatToolSuccess(await service.startHandoff(args));
+        return formatToolSuccess(service.withoutRawArtifactReply(await service.startHandoff(args)));
       } catch (err) {
         return formatToolError(err);
       }
@@ -155,7 +157,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
     },
     async (args) => {
       try {
-        return formatToolSuccess(await service.startHandoff(args));
+        return formatToolSuccess(service.withoutRawArtifactReply(await service.startHandoff(args)));
       } catch (err) {
         return formatToolError(err);
       }
@@ -231,7 +233,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
     },
     async (args) => {
       try {
-        return formatToolSuccess(await service.attachHandoff(args));
+        return formatToolSuccess(service.withoutRawArtifactReply(await service.attachHandoff(args)));
       } catch (err) {
         return formatToolError(err);
       }
@@ -260,7 +262,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
     "bridge_handoff_inspect",
     {
       title: "Read Stored Handoff Turn",
-      description: "Reads the current turn, exact saved reply, verification status, milestones and diagnostics from the local store without polling, dispatching or using a turn.",
+      description: "Reads the current turn, exact saved reply, verification status, milestones and diagnostics from the local store without polling, dispatching or using a turn. For `produce_artifact` handoffs it also returns the exact `artifactText`.",
       annotations: { readOnlyHint: true },
       inputSchema: InspectHandoffInputSchema.shape,
     },
@@ -278,7 +280,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
       inputSchema: RetryVerificationInputSchema.shape,
     },
     async (args) => {
-      try { return formatToolSuccess(await service.retryVerification(args)); }
+      try { return formatToolSuccess(service.withoutRawArtifactReply(await service.retryVerification(args))); }
       catch (err) { return formatToolError(err); }
     },
   );
@@ -293,7 +295,25 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
     },
     async (args) => {
       try {
-        return formatToolSuccess(await service.continueHandoff(args));
+        return formatToolSuccess(service.withoutRawArtifactReply(await service.continueHandoff(args)));
+      } catch (err) {
+        return formatToolError(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "bridge_artifact_commit",
+    {
+      title: "Approve and Deliver an Exact Artifact",
+      description:
+        "Approves the exact artifact of a settled `produce_artifact` turn by its SHA-256. With `delivery.kind: \"file\"` it creates the file under the operator's delivery root and never overwrites an existing one. With `sealed_only` it returns the approved bytes as `artifactText` and performs no side effect. Refuses a digest that any review marked `REVISE`, and requires a toolless `PASS` in `reviewHandoffId` when the contract sets `requireReview`. Repeating a completed commit returns the same receipt with `replayed: true`.",
+      annotations: { destructiveHint: true },
+      inputSchema: ArtifactCommitInputSchema.shape,
+    },
+    async (args) => {
+      try {
+        return formatToolSuccess(service.withoutRawArtifactReply(await service.commitArtifact(args)));
       } catch (err) {
         return formatToolError(err);
       }
@@ -327,7 +347,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
     },
     async (args) => {
       try {
-        return formatToolSuccess(await service.abortHandoff(args));
+        return formatToolSuccess(service.withoutRawArtifactReply(await service.abortHandoff(args)));
       } catch (err) {
         return formatToolError(err);
       }
@@ -344,7 +364,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
     },
     async (args) => {
       try {
-        return formatToolSuccess(await service.reconcileUncertainTurn(args));
+        return formatToolSuccess(service.withoutRawArtifactReply(await service.reconcileUncertainTurn(args)));
       } catch (err) {
         return formatToolError(err);
       }

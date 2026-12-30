@@ -1,13 +1,14 @@
 import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { terminateProcessTree } from "./process-spawn.js";
 import type { ClaudeCliPermissionMode } from "./types.js";
 
 const ownFile = fileURLToPath(import.meta.url);
+
+export const MAX_CLAUDE_CLI_STREAM_LINE_BYTES = 16 * 1024 * 1024;
 
 export interface ClaudeCliWorkerSpec {
   kind: "claude_cli_worker";
@@ -19,6 +20,9 @@ export interface ClaudeCliWorkerSpec {
   cwd: string;
   permissionMode: ClaudeCliPermissionMode;
   tools: string[];
+  /** Artifact modes: `system/init` must report exactly `tools`. */
+  attestTools?: true;
+  maxReplyBytes?: number;
   model?: string;
   effort?: "low" | "medium" | "high" | "max";
   safeMode: boolean;
@@ -30,6 +34,7 @@ export interface ClaudeCliWorkerSpec {
   queuedAt: number;
   heartbeatAt: number;
   verifiedInit?: boolean;
+  toolsAttested?: boolean;
   verifiedTerminal?: boolean;
   replyText?: string;
   errorText?: string;
@@ -47,7 +52,8 @@ export function parseClaudeCliWorkerSpec(raw?: string): ClaudeCliWorkerSpec | un
       typeof parsed.cliSessionId === "string" &&
       typeof parsed.executable === "string" &&
       typeof parsed.cwd === "string" &&
-      (parsed.permissionMode === "bypassPermissions" || parsed.permissionMode === "acceptEdits")
+      (parsed.permissionMode === "bypassPermissions" || parsed.permissionMode === "acceptEdits") &&
+      (parsed.attestTools !== true || Array.isArray(parsed.tools))
     ) {
       return parsed as ClaudeCliWorkerSpec;
     }
@@ -55,6 +61,54 @@ export function parseClaudeCliWorkerSpec(raw?: string): ClaudeCliWorkerSpec | un
     // Not a claude_cli_worker record.
   }
   return undefined;
+}
+
+/**
+ * Splits stdout on "\n" bytes only. Node's readline also breaks lines at U+2028 and U+2029, which
+ * are legal unescaped inside a JSON string.
+ */
+export class StreamLineSplitter {
+  private pending: Buffer[] = [];
+  private pendingBytes = 0;
+  private overflowed = false;
+
+  constructor(
+    private readonly onLine: (line: string) => void,
+    private readonly onOverflow: () => void,
+    private readonly maxLineBytes = MAX_CLAUDE_CLI_STREAM_LINE_BYTES,
+  ) {}
+
+  push(chunk: Buffer): void {
+    let start = 0;
+    while (!this.overflowed) {
+      const newline = chunk.indexOf(0x0a, start);
+      const part = chunk.subarray(start, newline < 0 ? chunk.length : newline);
+      this.pendingBytes += part.length;
+      if (this.pendingBytes > this.maxLineBytes) {
+        this.overflowed = true;
+        this.pending = [];
+        this.onOverflow();
+        return;
+      }
+      if (part.length > 0) this.pending.push(part);
+      if (newline < 0) return;
+      this.flush();
+      start = newline + 1;
+    }
+  }
+
+  /** Emits an unterminated last line. */
+  flush(): void {
+    if (this.overflowed || this.pendingBytes === 0) return;
+    const line = Buffer.concat(this.pending, this.pendingBytes).toString("utf8");
+    this.pending = [];
+    this.pendingBytes = 0;
+    this.onLine(line);
+  }
+}
+
+function toolProfile(tools: readonly unknown[]): string {
+  return JSON.stringify([...new Set(tools)].sort());
 }
 
 export function buildClaudeCliArgs(spec: ClaudeCliWorkerSpec): string[] {
@@ -189,14 +243,21 @@ export async function runClaudeCliWorker(dbPath: string, handoffId: string, turn
     let stderrTail = "";
     let permissionDenials: string[] = [];
     let stopped = false;
+    let toolsAttested = false;
+    let contractBroken = false;
+    const breakContract = (reason: string) => {
+      contractBroken = true;
+      errorText = reason;
+      void terminateProcessTree(proc);
+    };
 
     const exitPromise = new Promise<number | null>((resolveExit, rejectExit) => {
       proc.once("error", rejectExit);
       proc.once("close", resolveExit);
     });
 
-    const lines = createInterface({ input: proc.stdout });
-    lines.on("line", (line) => {
+    const lines = new StreamLineSplitter((line) => {
+      if (contractBroken) return;
       let event: Record<string, unknown>;
       try {
         const parsed = JSON.parse(line);
@@ -209,9 +270,18 @@ export async function runClaudeCliWorker(dbPath: string, handoffId: string, turn
         modeVerified =
           event.session_id === spec!.cliSessionId && event.permissionMode === spec!.permissionMode;
         if (!modeVerified) {
-          errorText =
-            "Claude session ID or effective permission mode did not match the configured target.";
-          void terminateProcessTree(proc);
+          breakContract("Claude session ID or effective permission mode did not match the configured target.");
+          return;
+        }
+        if (spec!.attestTools) {
+          toolsAttested =
+            Array.isArray(event.tools) && toolProfile(event.tools) === toolProfile(spec!.tools);
+          if (!toolsAttested) {
+            modeVerified = false;
+            const actual = Array.isArray(event.tools) ? toolProfile(event.tools).slice(0, 500) : "no tool list";
+            breakContract(`Tools attestation mismatch: expected ${toolProfile(spec!.tools)}, but Claude started with ${actual}.`);
+            return;
+          }
         }
       }
       if (event.type === "result" && event.session_id === spec!.cliSessionId) {
@@ -233,10 +303,16 @@ export async function runClaudeCliWorker(dbPath: string, handoffId: string, turn
           errorText = `Claude denied tools: ${denials.join(", ")}`;
         }
         if (typeof event.result === "string") {
+          if (spec!.maxReplyBytes && Buffer.byteLength(event.result, "utf8") > spec!.maxReplyBytes) {
+            breakContract(`Claude's reply exceeded the ${spec!.maxReplyBytes}-byte limit for this mode.`);
+            return;
+          }
           replyText = event.result;
         }
       }
-    });
+    }, () => breakContract(`Claude wrote a stream line longer than ${MAX_CLAUDE_CLI_STREAM_LINE_BYTES} bytes.`));
+    proc.stdout.on("data", (chunk: Buffer) => lines.push(chunk));
+    proc.stdout.once("end", () => lines.flush());
 
     proc.stderr.on("data", (chunk: Buffer) => {
       stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4_096);
@@ -282,6 +358,7 @@ export async function runClaudeCliWorker(dbPath: string, handoffId: string, turn
         heartbeatAt: Date.now(),
         verifiedInit: modeVerified,
         verifiedTerminal,
+        ...(spec.attestTools ? { toolsAttested } : {}),
         ...(replyText !== undefined ? { replyText } : {}),
         ...(errorText ? { errorText } : {}),
         ...(permissionDenials.length > 0 ? { permissionDenials } : {}),
@@ -289,7 +366,6 @@ export async function runClaudeCliWorker(dbPath: string, handoffId: string, turn
       saveSpec(db, handoffId, turnId, spec);
     } finally {
       clearInterval(heartbeat);
-      lines.close();
     }
   } catch (err) {
     if (spec) {

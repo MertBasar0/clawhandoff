@@ -84,6 +84,7 @@ test("MCP Stdio E2E: exposes handoff tools and autonomous-handoff prompt over JS
       const toolsList = await client.listTools();
       const toolNames = toolsList.tools.map((t) => t.name).sort();
       assert.deepEqual(toolNames, [
+        "bridge_artifact_commit",
         "bridge_handoff_abort",
         "bridge_handoff_attach",
         "bridge_handoff_continue",

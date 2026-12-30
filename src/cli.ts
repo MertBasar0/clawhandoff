@@ -186,7 +186,7 @@ async function runCliCommand(command: string, args: readonly string[]): Promise<
     }
     const service = new BridgeService(loadBridgeConfig(configPath));
     try {
-      const result = await service.attachHandoff({ handoffId, waitBudgetMs });
+      const result = service.withoutRawArtifactReply(await service.attachHandoff({ handoffId, waitBudgetMs }));
       process.stdout.write(JSON.stringify(result, null, 2) + "\n");
     } finally {
       await service.close();

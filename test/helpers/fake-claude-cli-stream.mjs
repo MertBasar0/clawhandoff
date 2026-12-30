@@ -15,7 +15,9 @@ function getFlag(name) {
 const sessionId = getFlag("--session-id") ?? getFlag("--resume") ?? "missing-session-id";
 const isResume = argv.includes("--resume");
 const permissionMode = getFlag("--permission-mode") ?? "default";
-const tools = getFlag("--tools") ?? "";
+// null means the flag was omitted, which gives a real session its default tools. "" means no tools.
+const tools = getFlag("--tools") ?? null;
+const DEFAULT_SESSION_TOOLS = ["Bash", "Read", "Glob", "Grep", "Edit", "Write"];
 const restricted = argv.includes("--restricted");
 const model = getFlag("--model");
 const effort = getFlag("--effort");
@@ -49,6 +51,8 @@ if (stateFile && existsSync(stateFile)) {
 }
 
 const reportedSessionId = turnConfig.mismatchSession ?? sessionId;
+// Artifact replies must name the turn that requested them, which only the prompt reveals.
+const artifactTurnId = /ARTIFACT-BEGIN:(turn_[0-9a-f-]+)>>>/.exec(promptText)?.[1] ?? "no-turn";
 const reportedMode = turnConfig.mismatchMode ?? permissionMode;
 
 process.stdout.write(
@@ -57,7 +61,9 @@ process.stdout.write(
     subtype: "init",
     session_id: reportedSessionId,
     permissionMode: reportedMode,
-    tools: tools.split(",").filter(Boolean),
+    ...(turnConfig.omitInitTools
+      ? {}
+      : { tools: turnConfig.initTools ?? (tools === null ? DEFAULT_SESSION_TOOLS : tools.split(",").filter(Boolean)) }),
   }) + "\n",
 );
 
@@ -77,7 +83,7 @@ const resultEvent = {
   session_id: reportedSessionId,
   result:
     turnConfig.replyText !== undefined
-      ? turnConfig.replyText
+      ? turnConfig.replyText.replaceAll("{{TURN_ID}}", artifactTurnId)
       : `Turn completed.\n\`\`\`handoff-result\n${JSON.stringify({
           disposition: "completed",
           summaryDelta: `Fake reply (${reportedMode})`,
@@ -88,5 +94,5 @@ const resultEvent = {
   ...(turnConfig.errors ? { errors: turnConfig.errors } : {}),
 };
 
-process.stdout.write(JSON.stringify(resultEvent) + "\n");
+await new Promise((resolve) => process.stdout.write(JSON.stringify(resultEvent) + "\n", resolve));
 process.exit(0);

@@ -2,10 +2,36 @@ export { A2AClient, CLAWHANDOFF_VERIFIED_HANDOFF_EXTENSION_URI } from "./a2a-cli
 export { AcpSessionClient, resolveAcpLaunchCommand } from "./acp-client.js";
 export { AcpxSessionClient, extractTextFromAcpxWatchMessage } from "./acpx-client.js";
 export { loadAcpxRuntimeModule } from "./acpx-loader.js";
+export {
+  artifactBeginSentinel,
+  artifactEndSentinel,
+  extractTurnArtifact,
+  isArtifactMode,
+  isAttestedReviewPass,
+  MAX_ARTIFACT_BYTES,
+  MAX_ARTIFACT_REPLY_BYTES,
+  type ArtifactExtraction,
+  type ArtifactMode,
+} from "./artifact.js";
 export { BridgeService } from "./bridge-service.js";
 export { CodexAppServerClient } from "./codex-client.js";
 export { loadBridgeConfig, normalizeA2ABaseUrl } from "./config.js";
 export { evaluateOrchestratorDirective } from "./directive.js";
+export {
+  classifyInterruptedCommit,
+  linkStagedArtifact,
+  parseArtifactCommitRecord,
+  removeStagedFile,
+  resolveDeliveryDestination,
+  resolveDeliveryRoot,
+  stageArtifactFile,
+  validateDeliveryPath,
+  type ArtifactCommitRecord,
+  type DeliveryDestination,
+  type FileCommitRecord,
+  type SealedCommitRecord,
+  type StagedFile,
+} from "./file-delivery.js";
 export { buildPrettySessionUrl, OpenClawGatewayClient } from "./gateway-client.js";
 export { GitVerifier } from "./git-verifier.js";
 export { GitHubReconciler } from "./github-reconciler.js";

@@ -527,6 +527,94 @@ export class BridgeStore {
     });
   }
 
+  /** Call inside withTransaction, after rechecking the commit's invariants there. */
+  insertArtifactCommitTurn(params: {
+    handoffId: string;
+    turnId: string;
+    turnNumber: number;
+    dispatchState: "settled" | "uncertain";
+    createParamsJson: string;
+    observed: ObservedResult;
+    directive: OrchestratorDirective;
+    errorText?: string;
+    now: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO handoff_turns (
+          turn_id, handoff_id, turn_number, kind, idempotency_key, dispatch_state,
+          run_id, prompt_text, create_params_json, observed_json, directive_json, error_text,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, 'commit_artifact', ?, ?, NULL, '', ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        params.turnId,
+        params.handoffId,
+        params.turnNumber,
+        `artifact-commit:${params.turnId}`,
+        params.dispatchState,
+        params.createParamsJson,
+        JSON.stringify(params.observed),
+        JSON.stringify(params.directive),
+        params.errorText ?? null,
+        params.now,
+        params.now,
+      );
+    this.db
+      .prepare("UPDATE handoff_sessions SET lifecycle_status = ?, updated_at = ? WHERE handoff_id = ?")
+      .run(params.dispatchState, params.now, params.handoffId);
+  }
+
+  /** Call inside withTransaction. Only an uncertain commit turn can change. */
+  updateArtifactCommitTurn(params: {
+    handoffId: string;
+    turnId: string;
+    dispatchState: "settled" | "failed" | "uncertain";
+    createParamsJson: string;
+    observed: ObservedResult;
+    directive: OrchestratorDirective;
+    errorText?: string;
+    now: string;
+  }): void {
+    const changed = this.db
+      .prepare(
+        `UPDATE handoff_turns
+         SET dispatch_state = ?, create_params_json = ?, observed_json = ?, directive_json = ?,
+             error_text = ?, updated_at = ?
+         WHERE turn_id = ? AND handoff_id = ? AND kind = 'commit_artifact' AND dispatch_state = 'uncertain'`,
+      )
+      .run(
+        params.dispatchState,
+        params.createParamsJson,
+        JSON.stringify(params.observed),
+        JSON.stringify(params.directive),
+        params.errorText ?? null,
+        params.now,
+        params.turnId,
+        params.handoffId,
+      ).changes;
+    if (changed !== 1) {
+      throw new BridgeError("RECONCILIATION_UNCERTAIN", "The artifact commit changed. Attach to check its current state.");
+    }
+    this.db
+      .prepare("UPDATE handoff_sessions SET lifecycle_status = ?, updated_at = ? WHERE handoff_id = ?")
+      .run(params.dispatchState, params.now, params.handoffId);
+  }
+
+  /** Whether any settled review of this digest, for any turn of the handoff, asked for a revision. */
+  hasReviseVerdict(handoffId: string, artifactSha256: string): boolean {
+    return this.db
+      .prepare(
+        `SELECT 1 FROM handoff_sessions s JOIN handoff_turns t ON t.handoff_id = s.handoff_id
+         WHERE s.mode = 'review_artifact' AND t.dispatch_state = 'settled'
+           AND json_extract(s.envelope_json, '$.reviewOf.handoffId') = ?
+           AND json_extract(s.envelope_json, '$.reviewOf.artifactSha256') = ?
+           AND json_extract(t.reported_json, '$.verdict') = 'REVISE'
+         LIMIT 1`,
+      )
+      .get(handoffId, artifactSha256) !== undefined;
+  }
+
   bindRemoteSessionId(handoffId: string, remoteSessionId: string, now: string): void {
     this.db
       .prepare(

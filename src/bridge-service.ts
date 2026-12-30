@@ -3,6 +3,12 @@ import { realpathSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  extractTurnArtifact,
+  isArtifactMode,
+  isAttestedReviewPass,
+  type ArtifactExtraction,
+} from "./artifact.js";
+import {
   normalizeDesignCanvasConfig,
   normalizeDesignFiles,
   normalizeDesignOutputDirectories,
@@ -23,13 +29,27 @@ import type {
   ExistingSessionSelector,
 } from "./claude-design-types.js";
 import { evaluateOrchestratorDirective } from "./directive.js";
+import {
+  classifyInterruptedCommit,
+  linkStagedArtifact,
+  parseArtifactCommitRecord,
+  removeStagedFile,
+  resolveDeliveryDestination,
+  resolveDeliveryRoot,
+  stageArtifactFile,
+  type ArtifactCommitRecord,
+  type FileCommitRecord,
+} from "./file-delivery.js";
 import { GitVerifier } from "./git-verifier.js";
 import { GitHubReconciler } from "./github-reconciler.js";
 import {
+  compileArtifactReviewPrompt,
   compileAuthorizePublishPrompt,
   compileFollowupPrompt,
   compileInitialHandoffPrompt,
+  parseProducerResult,
   parseReportedResult,
+  parseReviewResult,
 } from "./prompt-compiler.js";
 import { validateReceiverRoots } from "./receiver-sandbox.js";
 import { StartExistingHandoffInputSchema, validateAndNormalizeEnvelope } from "./schema.js";
@@ -48,15 +68,19 @@ import {
 import {
   BridgeError,
   type A2AObservedExtensionResult,
+  type ArtifactDeliveryContract,
+  type ArtifactDeliveryResult,
   type BridgeConfig,
   type BridgeTargetConfig,
   type ClaudeCliObservedResult,
   type DeliveryDiagnosis,
   type HandoffEnvelopeV2,
+  type HandoffMode,
   type HandoffResultEnvelopeV2,
   type HandoffSummary,
   type LifecycleStatus,
   type ObservedResult,
+  type OrchestratorDirective,
   type PreflightResult,
   type ReportedResult,
   type SessionRecord,
@@ -92,6 +116,38 @@ interface InFlightDesignStart {
 function hasPendingReply(turn: TurnRecord): turn is TurnRecord & { rawReplyText: string; reported: ReportedResult } {
   return (turn.dispatchState === "dispatched" || turn.dispatchState === "uncertain")
     && typeof turn.rawReplyText === "string" && turn.reported !== undefined;
+}
+
+type ProducedArtifact = Extract<ArtifactExtraction, { ok: true }>;
+
+function requiresReview(session: SessionRecord): boolean {
+  return session.envelope.delivery?.requireReview === true;
+}
+
+/** An interrupted file commit. Only attach may resolve it, from the files themselves. */
+function isUncertainCommit(turn: TurnRecord): boolean {
+  return turn.kind === "commit_artifact" && turn.dispatchState === "uncertain";
+}
+
+function commitObserved(delivery?: ArtifactDeliveryResult, note?: string): ObservedResult {
+  return {
+    reachableRefVerified: false,
+    reconciledPrState: "none",
+    ...(delivery ? { artifact: { sha256: delivery.sha256, bytes: delivery.bytes }, delivery } : {}),
+    ...(note ? { verificationNotes: [note] } : {}),
+  };
+}
+
+function fileDelivery(record: FileCommitRecord, state: "committed" | "not_committed"): ArtifactDeliveryResult {
+  return {
+    kind: "file",
+    state,
+    rootId: record.rootId,
+    path: record.relativePath,
+    resolvedPath: record.destinationPath,
+    sha256: record.expectedSha256,
+    bytes: record.bytes,
+  };
 }
 
 export class BridgeService {
@@ -165,8 +221,17 @@ export class BridgeService {
     return this.adapterFor(target.transport ?? "gateway");
   }
 
-  private buildRemoteSessionKey(target: BridgeTargetConfig, handoffId: string): string {
-    return this.adapterForTarget(target).buildRemoteSessionKey(target, handoffId);
+  private buildRemoteSessionKey(target: BridgeTargetConfig, handoffId: string, mode: HandoffMode): string {
+    return this.adapterForTarget(target).buildRemoteSessionKey(target, handoffId, mode);
+  }
+
+  /** Bridge state, installed code and the operator's config must stay out of reach of delegated writes. */
+  private protectedPaths(): string[] {
+    return [
+      this.config.dataDir,
+      join(dirname(fileURLToPath(import.meta.url)), ".."),
+      ...(this.config.configFilePath ? [this.config.configFilePath] : []),
+    ];
   }
 
   private sessionTransport(session: SessionRecord): TargetTransport {
@@ -349,6 +414,12 @@ export class BridgeService {
       this.config.defaultPublisherOwner ?? "remote_gated",
     );
     const target = this.getTarget(params.targetId);
+    if (isArtifactMode(normalized.mode) && (target.transport !== "claude-cli" || params.worktreeName)) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Mode "${normalized.mode}" requires a claude-cli target, whose tools the bridge can attest, and no worktreeName.`,
+      );
+    }
     this.requireWriteScope(target, normalized, params.worktreeName);
     if (target.transport === "desktop") {
       throw new BridgeError(
@@ -364,8 +435,18 @@ export class BridgeService {
     }
 
     // Idempotent requestId check: never create a duplicate handoff if retried with same requestId.
+    const requestFingerprint = contractFingerprint({ targetId: params.targetId, envelope: normalized });
     const existing = this.store.getSessionByRequestId(normalized.requestId);
     if (existing) {
+      if (
+        (isArtifactMode(existing.mode) || isArtifactMode(normalized.mode)) &&
+        existing.requestFingerprint !== requestFingerprint
+      ) {
+        throw new BridgeError(
+          "INVALID_CONTRACT_CONFLICT",
+          `requestId "${normalized.requestId}" is already bound to a different contract (${existing.handoffId}).`,
+        );
+      }
       const prior = existing.envelope.requestedCapabilities.receiverWriteRoots;
       const next = normalized.requestedCapabilities.receiverWriteRoots;
       if (
@@ -383,6 +464,11 @@ export class BridgeService {
         waitBudgetMs: params.waitBudgetMs,
       });
     }
+
+    if (normalized.delivery?.kind === "file") {
+      resolveDeliveryRoot(normalized.delivery.rootId, this.config.deliveryRoots, this.protectedPaths());
+    }
+    const reviewSubject = normalized.reviewOf ? this.requireReviewSubject(normalized) : undefined;
 
     const source = normalized.gitContext;
     const immutable = normalized.mode === "publish_unchanged" || normalized.mode === "verify_only";
@@ -425,13 +511,22 @@ export class BridgeService {
     const idempotencyKey = `idem_${randomUUID()}`;
     const now = new Date().toISOString();
 
-    const promptText = compileInitialHandoffPrompt({
-      handoffId,
-      envelope: envelopeWithTree,
-      isolatedWorktreePath,
-    });
+    const promptText = reviewSubject
+      ? compileArtifactReviewPrompt({
+          handoffId,
+          turnId,
+          outcome: envelopeWithTree.outcome,
+          acceptanceCriteria: envelopeWithTree.acceptanceCriteria,
+          artifact: reviewSubject,
+        })
+      : compileInitialHandoffPrompt({
+          handoffId,
+          turnId,
+          envelope: envelopeWithTree,
+          isolatedWorktreePath,
+        });
 
-    const remoteSessionKey = this.buildRemoteSessionKey(target, handoffId);
+    const remoteSessionKey = this.buildRemoteSessionKey(target, handoffId, envelopeWithTree.mode);
     const isGateway = target.transport === undefined || target.transport === "gateway";
     const createRpcParams = isGateway
       ? {
@@ -467,6 +562,7 @@ export class BridgeService {
       worktreeName: params.worktreeName,
       remoteSessionKey,
       remoteSessionUrl: initialRemoteSessionUrl,
+      ...(isArtifactMode(envelopeWithTree.mode) ? { requestFingerprint } : {}),
       lifecycleStatus: "running",
       maxAutonomousTurns: null,
       sameBlockerStreak: 0,
@@ -857,6 +953,13 @@ export class BridgeService {
       );
     }
 
+    if (isArtifactMode(params.envelope?.mode)) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Mode "${params.envelope!.mode}" requires a claude-cli target and bridge_handoff_start.`,
+      );
+    }
+
     const requestId = params.designTask ? params.designTask.requestId : params.envelope!.requestId;
     const brief = params.designTask ? params.designTask.brief : params.envelope!.outcome;
     const rawFiles = params.designTask ? params.designTask.files : params.files ?? [];
@@ -1161,13 +1264,345 @@ export class BridgeService {
     return this.store.withTransaction(() => {
       const session = this.requireSession(params.handoffId);
       const turn = this.requireLatestTurn(params.handoffId, params.expectedTurnId);
-      return this.buildEnvelopeFromRecords(session, turn);
+      const result = this.buildEnvelopeFromRecords(session, turn);
+      if (session.mode !== "produce_artifact") return result;
+      const artifactTurnId = turn.kind === "commit_artifact"
+        ? parseArtifactCommitRecord(turn.createParamsJson)?.artifactTurnId
+        : turn.turnId;
+      const artifact = this.findProducedArtifact(params.handoffId, artifactTurnId);
+      return artifact ? { ...result, artifactText: artifact.text } : result;
     }, "read");
+  }
+
+  /**
+   * What a tool result carries for a routine call: artifact modes leave out the raw reply, which can
+   * hold the whole artifact. inspectHandoff returns it in full.
+   */
+  withoutRawArtifactReply(result: HandoffResultEnvelopeV2): HandoffResultEnvelopeV2 {
+    if (!isArtifactMode(this.requireSession(result.handoffId).mode)) return result;
+    const { rawReplyText: _omitted, ...rest } = result;
+    return rest;
+  }
+
+  /** Re-extracts a settled producer turn's artifact and checks it against the recorded digest. */
+  private findProducedArtifact(handoffId: string, turnId?: string): ProducedArtifact | undefined {
+    const turn = this.store.listTurns(handoffId).find((item) => item.turnId === turnId);
+    if (turn?.dispatchState !== "settled" || !turn.rawReplyText || !turn.observed?.artifact) return undefined;
+    const extracted = extractTurnArtifact(turn.rawReplyText, turn.turnId);
+    return extracted.ok && extracted.sha256 === turn.observed.artifact.sha256 ? extracted : undefined;
+  }
+
+  /** Loads the exact artifact a review names, and holds the review to the producer's own contract. */
+  private requireReviewSubject(envelope: HandoffEnvelopeV2): ProducedArtifact {
+    const reviewOf = envelope.reviewOf!;
+    const producer = this.store.getSession(reviewOf.handoffId);
+    const artifact = producer?.mode === "produce_artifact"
+      ? this.findProducedArtifact(reviewOf.handoffId, reviewOf.turnId)
+      : undefined;
+    if (!producer || artifact?.sha256 !== reviewOf.artifactSha256) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        "reviewOf must name a settled produce_artifact turn and the exact observed.artifact.sha256 recorded for it.",
+      );
+    }
+    if (
+      envelope.outcome !== producer.envelope.outcome ||
+      JSON.stringify(envelope.acceptanceCriteria) !== JSON.stringify(producer.envelope.acceptanceCriteria)
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        "A review must use the producer handoff's exact outcome and acceptanceCriteria.",
+      );
+    }
+    return artifact;
+  }
+
+  /**
+   * Checks everything an approval depends on. Runs before staging and again inside the write
+   * transaction that records the commit.
+   */
+  private requireCommittable(params: {
+    handoffId: string;
+    expectedTurnId: string;
+    expectedSha256: string;
+    reviewHandoffId?: string;
+  }): { session: SessionRecord; delivery: ArtifactDeliveryContract; artifact: ProducedArtifact; nextTurnNumber: number } {
+    const session = this.requireSession(params.handoffId);
+    const delivery = session.envelope.delivery;
+    if (session.mode !== "produce_artifact" || !delivery) {
+      throw new BridgeError("INVALID_CONTRACT_CONFLICT", "Only a produce_artifact handoff can be committed.");
+    }
+    const turns = this.store.listTurns(params.handoffId);
+    const nextTurnNumber = (turns.at(-1)?.turnNumber ?? 0) + 1;
+    if (turns.at(-1) && isUncertainCommit(turns.at(-1)!)) {
+      throw new BridgeError(
+        "RECONCILIATION_UNCERTAIN",
+        "An earlier commit of this artifact was interrupted. Call bridge_handoff_attach to reconcile it first.",
+      );
+    }
+    while (
+      turns.at(-1)?.kind === "commit_artifact" &&
+      turns.at(-1)!.dispatchState === "failed" &&
+      parseArtifactCommitRecord(turns.at(-1)!.createParamsJson)?.artifactTurnId === params.expectedTurnId
+    ) turns.pop();
+    if (turns.at(-1)?.turnId !== params.expectedTurnId || turns.at(-1)!.dispatchState !== "settled") {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        "expectedTurnId is not this handoff's latest settled producer turn. Inspect the handoff again.",
+      );
+    }
+    const artifact = this.findProducedArtifact(params.handoffId, params.expectedTurnId);
+    if (artifact?.sha256 !== params.expectedSha256) {
+      throw new BridgeError("CONTRACT_VIOLATION", "The stored artifact of this turn does not have expectedSha256.");
+    }
+    if (this.store.hasReviseVerdict(params.handoffId, params.expectedSha256)) {
+      throw new BridgeError(
+        "CONTRACT_VIOLATION",
+        "A review returned REVISE for this digest, which vetoes it permanently.",
+        "Send the defects to the producer with bridge_handoff_continue and review the new artifact.",
+      );
+    }
+    if (delivery.requireReview || params.reviewHandoffId) {
+      const review = params.reviewHandoffId ? this.store.getSession(params.reviewHandoffId) : undefined;
+      const reviewTurn = review && this.store.getLatestTurn(review.handoffId);
+      const reviewOf = review?.envelope.reviewOf;
+      if (
+        review?.mode !== "review_artifact" ||
+        reviewOf?.handoffId !== params.handoffId ||
+        reviewOf.turnId !== params.expectedTurnId ||
+        reviewOf.artifactSha256 !== params.expectedSha256 ||
+        reviewTurn?.dispatchState !== "settled" ||
+        !isAttestedReviewPass(reviewTurn.reported, reviewTurn.observed)
+      ) {
+        throw new BridgeError(
+          "CONTRACT_VIOLATION",
+          "This commit needs a reviewHandoffId whose settled, toolless review returned PASS without blockers for this exact turn and digest.",
+        );
+      }
+    }
+    return { session, delivery, artifact, nextTurnNumber };
+  }
+
+  private commitDirective(session: SessionRecord, observed: ObservedResult): OrchestratorDirective {
+    return evaluateOrchestratorDirective({
+      mode: session.mode,
+      lifecycleStatus: "settled",
+      publisherOwner: session.publisherOwner,
+      priorSameBlockerStreak: 0,
+      observed,
+    }).directive;
+  }
+
+  /** Records how a file commit ended. Call inside withTransaction. */
+  private finishFileCommit(
+    session: SessionRecord,
+    turnId: string,
+    record: FileCommitRecord,
+    outcome: "settled" | "failed" | "uncertain",
+    errorText?: string,
+  ): void {
+    const observed = commitObserved(
+      outcome === "uncertain" ? undefined : fileDelivery(record, outcome === "settled" ? "committed" : "not_committed"),
+      errorText,
+    );
+    this.store.updateArtifactCommitTurn({
+      handoffId: session.handoffId,
+      turnId,
+      dispatchState: outcome,
+      createParamsJson: JSON.stringify(record),
+      observed,
+      directive: outcome === "settled"
+        ? this.commitDirective(session, observed)
+        : { action: "ESCALATE_TO_HUMAN", reason: errorText ?? "The artifact was not committed.", remainingTurnBudget: null },
+      errorText,
+      now: new Date().toISOString(),
+    });
+  }
+
+  /** The stored result of a settled commit. A sealed approval is the only one that returns the text. */
+  private commitReceipt(handoffId: string, replayed: boolean): HandoffResultEnvelopeV2 {
+    const turn = this.requireLatestTurn(handoffId);
+    const result = this.buildEnvelopeFromRecords(this.requireSession(handoffId), turn);
+    const delivery = result.observed.delivery;
+    const artifact = delivery?.kind === "sealed_only"
+      ? this.findProducedArtifact(handoffId, parseArtifactCommitRecord(turn.createParamsJson)?.artifactTurnId)
+      : undefined;
+    return {
+      ...result,
+      ...(artifact ? { artifactText: artifact.text } : {}),
+      ...(replayed && delivery
+        ? { observed: { ...result.observed, delivery: { ...delivery, replayed: true } } }
+        : {}),
+    };
+  }
+
+  /**
+   * Approves one exact artifact. For file delivery it also creates the file, never replacing an
+   * existing one. Runs without awaiting, so no other call in this process can interleave.
+   */
+  async commitArtifact(params: {
+    handoffId: string;
+    expectedTurnId: string;
+    expectedSha256: string;
+    reviewHandoffId?: string;
+  }): Promise<HandoffResultEnvelopeV2> {
+    params = { ...params, expectedSha256: params.expectedSha256.toLowerCase() };
+    if (this.inFlightMutations.has(params.handoffId)) {
+      throw new BridgeError("BUSY_ACTIVE_TURN", `Handoff "${params.handoffId}" already has an operation in flight.`);
+    }
+    this.requireSession(params.handoffId);
+    const latest = this.requireLatestTurn(params.handoffId);
+    if (latest.kind === "commit_artifact" && latest.dispatchState === "settled") {
+      const committed = parseArtifactCommitRecord(latest.createParamsJson);
+      if (
+        committed?.artifactTurnId !== params.expectedTurnId ||
+        committed.expectedSha256 !== params.expectedSha256
+      ) {
+        throw new BridgeError("INVALID_CONTRACT_CONFLICT", "This handoff already committed a different artifact.");
+      }
+      if ("tempPath" in committed) removeStagedFile(committed);
+      return this.commitReceipt(params.handoffId, true);
+    }
+
+    const { delivery, artifact } = this.requireCommittable(params);
+    const commitTurnId = `turn_${randomUUID()}`;
+    const approved = {
+      kind: "artifact_commit" as const,
+      artifactTurnId: params.expectedTurnId,
+      expectedSha256: params.expectedSha256,
+      bytes: artifact.bytes,
+      ...(params.reviewHandoffId ? { reviewHandoffId: params.reviewHandoffId } : {}),
+    };
+    const insert = (
+      dispatchState: "settled" | "uncertain",
+      record: ArtifactCommitRecord,
+      observed: ObservedResult,
+      note?: string,
+    ) => {
+      const { session, nextTurnNumber } = this.requireCommittable(params);
+      this.store.insertArtifactCommitTurn({
+        handoffId: params.handoffId,
+        turnId: commitTurnId,
+        turnNumber: nextTurnNumber,
+        dispatchState,
+        createParamsJson: JSON.stringify(record),
+        observed,
+        directive: note
+          ? { action: "ESCALATE_TO_HUMAN", reason: note, remainingTurnBudget: null }
+          : this.commitDirective(session, observed),
+        errorText: note,
+        now: new Date().toISOString(),
+      });
+    };
+
+    if (delivery.kind === "sealed_only") {
+      const observed = commitObserved({
+        kind: "sealed_only",
+        state: "approved",
+        purpose: delivery.purpose,
+        sha256: artifact.sha256,
+        bytes: artifact.bytes,
+      });
+      this.store.withTransaction(() => insert("settled", { ...approved, purpose: delivery.purpose }, observed));
+      return this.commitReceipt(params.handoffId, false);
+    }
+
+    const root = resolveDeliveryRoot(delivery.rootId, this.config.deliveryRoots, this.protectedPaths());
+    const destination = resolveDeliveryDestination(root, delivery.path);
+    const staged = stageArtifactFile(destination.destinationPath, artifact.text);
+    const record: FileCommitRecord = {
+      ...approved,
+      ...destination,
+      ...staged,
+      rootId: delivery.rootId,
+      relativePath: delivery.path,
+    };
+    // Transaction A records the intent, so a crash after this point is always reconcilable.
+    try {
+      const note = "The file commit was interrupted. Call bridge_handoff_attach to reconcile it from the files on disk.";
+      this.store.withTransaction(() => insert("uncertain", record, commitObserved(undefined, note), note));
+    } catch (err) {
+      removeStagedFile(staged);
+      throw err;
+    }
+    // Transaction B links, verifies and settles. If it cannot commit, the temp file stays for recovery.
+    let failure: unknown;
+    this.store.withTransaction(() => {
+      const session = this.requireSession(params.handoffId);
+      const current = this.requireLatestTurn(params.handoffId);
+      if (current.turnId !== commitTurnId || !isUncertainCommit(current)) {
+        throw new BridgeError("RECONCILIATION_UNCERTAIN", "Another process reconciled this commit. Attach to check its state.");
+      }
+      try {
+        linkStagedArtifact(root, record);
+      } catch (err) {
+        if (err instanceof BridgeError && err.code === "RECONCILIATION_UNCERTAIN") throw err;
+        failure = err;
+      }
+      if (failure) {
+        this.finishFileCommit(session, commitTurnId, record, "failed", failure instanceof Error ? failure.message : String(failure));
+      } else {
+        this.finishFileCommit(session, commitTurnId, record, "settled");
+      }
+    });
+    removeStagedFile(staged);
+    if (failure) throw failure;
+    return this.commitReceipt(params.handoffId, false);
+  }
+
+  /** Resolves an interrupted file commit from what is on disk. Never links or resends anything. */
+  private recoverArtifactCommit(handoffId: string): HandoffResultEnvelopeV2 {
+    let staged: FileCommitRecord | undefined;
+    this.store.withTransaction(() => {
+      const session = this.requireSession(handoffId);
+      const turn = this.requireLatestTurn(handoffId);
+      const record = parseArtifactCommitRecord(turn.createParamsJson);
+      if (!isUncertainCommit(turn) || !record || !("tempPath" in record)) return;
+      const outcome = classifyInterruptedCommit(record);
+      if (outcome === "uncertain") {
+        this.finishFileCommit(
+          session,
+          turn.turnId,
+          { ...record, recoveryEscalatedAt: record.recoveryEscalatedAt ?? new Date().toISOString() },
+          outcome,
+          `Cannot tell whether the interrupted commit delivered the approved file. Inspect "${record.destinationPath}" and "${record.tempPath}". Then attach again, or close the turn with bridge_handoff_reconcile.`,
+        );
+        return;
+      }
+      staged = record;
+      this.finishFileCommit(
+        session,
+        turn.turnId,
+        record,
+        outcome,
+        outcome === "failed" ? "The interrupted commit never created its destination file. It is safe to commit again." : undefined,
+      );
+    });
+    if (staged) removeStagedFile(staged);
+    return this.buildEnvelopeFromRecords(this.requireSession(handoffId), this.requireLatestTurn(handoffId));
+  }
+
+  /** Until attach has examined an interrupted commit, closing it could hide a delivered file. */
+  private requireRecoveredCommit(turn: TurnRecord): void {
+    if (!isUncertainCommit(turn)) return;
+    const record = parseArtifactCommitRecord(turn.createParamsJson);
+    if (record && "tempPath" in record && record.recoveryEscalatedAt) return;
+    throw new BridgeError(
+      "RECONCILIATION_UNCERTAIN",
+      "This artifact commit was interrupted and has not been reconciled. Call bridge_handoff_attach first.",
+    );
+  }
+
+  private refuseArtifactMode(session: SessionRecord, operation: string): void {
+    if (isArtifactMode(session.mode)) {
+      throw new BridgeError("INVALID_CONTRACT_CONFLICT", `${operation} does not apply to mode "${session.mode}".`);
+    }
   }
 
   /** Unlike attach, a retry can never issue a prompt or operate on a replacement turn. */
   async retryVerification(params: { handoffId: string; turnId: string }): Promise<HandoffResultEnvelopeV2> {
     const session = this.requireSession(params.handoffId);
+    this.refuseArtifactMode(session, "Git and pull request verification");
     const turn = this.requireLatestTurn(params.handoffId);
     if (turn.turnId !== params.turnId) {
       throw new BridgeError("INVALID_CONTRACT_CONFLICT", "The selected verification belongs to an earlier turn.");
@@ -1202,6 +1637,10 @@ export class BridgeService {
       latestTurn.observed &&
       latestTurn.directive
     ) {
+      if (latestTurn.kind === "commit_artifact") {
+        const committed = parseArtifactCommitRecord(latestTurn.createParamsJson);
+        if (committed && "tempPath" in committed) removeStagedFile(committed);
+      }
       return this.buildEnvelopeFromRecords(session, latestTurn);
     }
 
@@ -1211,6 +1650,8 @@ export class BridgeService {
         `Another operation is currently reconciling or dispatching handoff "${params.handoffId}".`,
       );
     }
+
+    if (isUncertainCommit(latestTurn)) return this.recoverArtifactCommit(params.handoffId);
 
     this.inFlightMutations.add(params.handoffId);
     try {
@@ -1263,6 +1704,24 @@ export class BridgeService {
       }
       const latestTurn = this.requireLatestTurn(params.handoffId);
 
+      if (session.mode === "review_artifact") {
+        throw new BridgeError(
+          "INVALID_CONTRACT_CONFLICT",
+          "A review is independent and single-turn. Start a new review_artifact handoff instead.",
+        );
+      }
+      if (
+        latestTurn.kind === "commit_artifact" &&
+        (latestTurn.dispatchState === "settled" || latestTurn.dispatchState === "uncertain")
+      ) {
+        throw new BridgeError(
+          "INVALID_CONTRACT_CONFLICT",
+          latestTurn.dispatchState === "settled"
+            ? "This handoff's artifact is committed. Start a new handoff for further work."
+            : "This handoff has an interrupted artifact commit. Call bridge_handoff_attach to reconcile it first.",
+        );
+      }
+
       if (
         session.lifecycleStatus === "running" ||
         session.lifecycleStatus === "uncertain" ||
@@ -1298,6 +1757,8 @@ export class BridgeService {
       }
 
       const nextTurnNumber = latestTurn.turnNumber + 1;
+      // The follow-up prompt of an artifact producer must name its own turn.
+      const turnId = `turn_${randomUUID()}`;
       let promptText: string;
       let authorizedHead: { ref: string; sha: string; treeSha: string } | undefined;
 
@@ -1396,6 +1857,7 @@ export class BridgeService {
         }
         promptText = compileFollowupPrompt({
           handoffId: params.handoffId,
+          ...(session.mode === "produce_artifact" ? { artifactTurnId: turnId } : {}),
           turnNumber: nextTurnNumber,
           message: params.message,
           updatedSourceCommitSha: params.updatedSourceCommitSha?.toLowerCase(),
@@ -1405,7 +1867,6 @@ export class BridgeService {
         });
       }
 
-      const turnId = `turn_${randomUUID()}`;
       const idempotencyKey = `idem_${randomUUID()}`;
       const now = new Date().toISOString();
 
@@ -1461,6 +1922,7 @@ export class BridgeService {
     remoteUrlOrPath?: string;
   }): Promise<HandoffResultEnvelopeV2> {
     const session = this.requireSession(params.handoffId);
+    this.refuseArtifactMode(session, "Git verification");
     const latestTurn = this.requireLatestTurn(params.handoffId);
     if (session.lifecycleStatus !== "settled" && session.lifecycleStatus !== "failed") {
       throw new BridgeError("BUSY_ACTIVE_TURN", "Attach to settle the current turn before updating its verification result.");
@@ -1522,12 +1984,13 @@ export class BridgeService {
     if (turn.dispatchState === "aborted" || turn.dispatchState === "settled" || turn.dispatchState === "failed") {
       return this.buildEnvelopeFromRecords(session, turn);
     }
+    this.requireRecoveredCommit(turn);
     const recordedTransport = this.sessionTransport(session);
     if (hasPendingReply(turn) && !params.localOnly) {
       throw new BridgeError("INVALID_CONTRACT_CONFLICT", "The target already replied. Retry verification of the saved reply.");
     }
     // Local-only abandonment never touches Chrome or remote processes, even if the operator changed the target URL.
-    if (params.localOnly || (recordedTransport !== "gateway" && turn.dispatchState === "prepared")) {
+    if (params.localOnly || isUncertainCommit(turn) || (recordedTransport !== "gateway" && turn.dispatchState === "prepared")) {
       if (recordedTransport === "gateway") {
         throw new BridgeError("INVALID_INPUT", "localOnly applies to non-Gateway handoffs or existing browser chats.");
       }
@@ -1559,6 +2022,7 @@ export class BridgeService {
       throw new BridgeError("INVALID_INPUT", "Give the reason the uncertain turn can be closed (what you checked on the target).");
     }
     const selected = this.requireLatestTurn(params.handoffId, params.expectedTurnId);
+    this.requireRecoveredCommit(selected);
     if (params.expectedTurnId && (selected.dispatchState !== "uncertain" || hasPendingReply(selected))) {
       throw new BridgeError("INVALID_CONTRACT_CONFLICT", "Only the selected uncertain turn without a saved reply can be closed.");
     }
@@ -1642,7 +2106,9 @@ export class BridgeService {
     const pubLedger = this.store.getPublicationLedger(session.handoffId);
 
     if (runFailedError) {
-      const prCheck = await this.githubReconciler.reconcilePullRequest({
+      const prCheck = isArtifactMode(session.mode)
+        ? { prState: "none" as const, prUrl: undefined }
+        : await this.githubReconciler.reconcilePullRequest({
         repoId: session.repoId,
         headRef: pubLedger.headRef ?? session.sourceRemoteRef,
         headSha: pubLedger.headSha ?? session.pinnedSourceCommitSha,
@@ -1693,6 +2159,9 @@ export class BridgeService {
         errorText: "Run reached a terminal state, but its exact reply is unavailable. Inspect this target session before continuing.", now });
       return this.buildRunningOrUncertainResult(this.requireSession(session.handoffId), this.requireLatestTurn(session.handoffId));
     }
+    if (isArtifactMode(session.mode)) {
+      return this.settleArtifactReply(session, turn, rawReply, claudeCliObserved);
+    }
     const reported = parseReportedResult(rawReply, this.sessionTransport(session), {
       a2aInputRequired,
     });
@@ -1707,6 +2176,56 @@ export class BridgeService {
       claudeCliObserved,
       deliveryDiagnosis,
     });
+  }
+
+  /**
+   * Settles an artifact-mode reply in one write. Nothing about it needs Git, GitHub or the network,
+   * so it has no pending verification state in which its tool attestation could be lost.
+   */
+  private settleArtifactReply(
+    session: SessionRecord,
+    turn: TurnRecord,
+    rawReply: string,
+    claudeCli?: ClaudeCliObservedResult,
+  ): HandoffResultEnvelopeV2 {
+    const extraction = session.mode === "produce_artifact"
+      ? extractTurnArtifact(rawReply, turn.turnId)
+      : undefined;
+    const reported = extraction ? parseProducerResult(extraction) : parseReviewResult(rawReply);
+    const observed: ObservedResult = {
+      reachableRefVerified: false,
+      reconciledPrState: "none",
+      ...(claudeCli ? { claudeCli } : {}),
+      ...(extraction?.ok ? { artifact: { sha256: extraction.sha256, bytes: extraction.bytes } } : {}),
+    };
+    const evaluated = evaluateOrchestratorDirective({
+      mode: session.mode,
+      lifecycleStatus: "settled",
+      publisherOwner: session.publisherOwner,
+      priorSameBlockerStreak: session.sameBlockerStreak,
+      priorBlockerFingerprint: session.lastBlockerFingerprint,
+      evidenceSourceRefs: session.envelope.priorEvidence.map((item) => item.sourceRef),
+      reported,
+      observed,
+      artifactReviewRequired: requiresReview(session),
+    });
+    this.store.settleTurn({
+      handoffId: session.handoffId,
+      turnId: turn.turnId,
+      lifecycleStatus: "settled",
+      dispatchState: "settled",
+      rawReplyText: rawReply,
+      reported,
+      observed,
+      directive: evaluated.directive,
+      sameBlockerStreak: evaluated.sameBlockerStreak,
+      lastBlockerFingerprint: evaluated.blockerFingerprint,
+      now: new Date().toISOString(),
+    });
+    return this.buildEnvelopeFromRecords(
+      this.requireSession(session.handoffId),
+      this.requireLatestTurn(session.handoffId),
+    );
   }
 
   private async verifyCheckpoint(
@@ -1856,6 +2375,7 @@ export class BridgeService {
         evidenceSourceRefs: session.envelope.priorEvidence.map((item) => item.sourceRef),
         reported: turn.reported,
         observed,
+        artifactReviewRequired: requiresReview(session),
       }).directive;
 
     return {

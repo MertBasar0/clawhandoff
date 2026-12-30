@@ -9,6 +9,7 @@ import {
   type GatewayTargetConfig,
   type PublisherOwner,
 } from "./types.js";
+import { DELIVERY_ROOT_ID } from "./file-delivery.js";
 
 const PublisherOwnerConfigSchema = z.enum(["none", "local", "remote_gated"]);
 
@@ -276,6 +277,12 @@ const BridgeConfigFileSchema = z.object({
   defaultPublisherOwner: PublisherOwnerConfigSchema.optional(),
   defaultWaitBudgetMs: z.number().int().min(0).max(120_000).optional(),
   defaultMaxAutonomousTurns: z.number().int().nonnegative().nullable().optional(),
+  deliveryRoots: z
+    .record(
+      z.string().regex(DELIVERY_ROOT_ID, "Use a short root ID of letters, digits, dots, underscores or hyphens."),
+      z.string().min(1).refine(isAbsolute, "Supply an absolute delivery directory."),
+    )
+    .optional(),
   targets: z.record(z.string(), BridgeTargetSchema),
 });
 
@@ -320,6 +327,7 @@ export function loadBridgeConfig(explicitConfigPath?: string): BridgeConfig {
       git: parsed.data.git,
       defaultPublisherOwner: parsed.data.defaultPublisherOwner ?? envPublisherOwner ?? "remote_gated",
       defaultWaitBudgetMs: parsed.data.defaultWaitBudgetMs,
+      deliveryRoots: parsed.data.deliveryRoots,
       targets: parsed.data.targets,
     };
   }
