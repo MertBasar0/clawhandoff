@@ -1,0 +1,9 @@
+{
+  "display_name": "ClawHandoff Desktop Bridge",
+  "description": "Delivers allowlisted ClawHandoff tasks to idle Antigravity Desktop conversations via agentapi send-message.",
+  "command": "node",
+  "args": [
+    "worker.mjs"
+  ],
+  "restart_policy": "always"
+}

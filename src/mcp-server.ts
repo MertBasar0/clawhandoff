@@ -118,7 +118,7 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
     {
       title: "Bridge Preflight Check",
       description:
-        "Checks the configured target (OpenClaw Gateway, browser chat, A2A Agent Card, local Codex app-server, ACP agent, acpx shared runtime, native Claude CLI, or Claude Desktop Code) and optional rival PR warnings. Inspect targetHealthy/authReady (plus browserReady for browser targets, agentCard for A2A targets, or desktopReadiness for Claude Desktop targets).",
+        "Checks the configured target (OpenClaw Gateway, browser chat, A2A Agent Card, local Codex app-server, ACP agent, acpx shared runtime, native Claude CLI, Claude Desktop Code, or Antigravity Desktop App) and optional rival PR warnings. Inspect targetHealthy/authReady (plus browserReady for browser targets, agentCard for A2A targets, desktopReadiness for Claude Desktop targets, or antigravityReadiness for Antigravity Desktop targets).",
       inputSchema: PreflightInputSchema.shape,
     },
     async (args) => {
@@ -167,9 +167,9 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
   server.registerTool(
     "bridge_sessions_list",
     {
-      title: "List Allowlisted Existing Claude Desktop Code Sessions",
+      title: "List Allowlisted Existing Desktop Sessions",
       description:
-        "Lists allowlisted open Claude Desktop Code chats with exact desktopSessionId, cliSessionId, title, workspace cwd, parent/root ancestry, live status, permission mode, title uniqueness, and readiness without exposing unrelated chats.",
+        "Lists allowlisted open Claude Desktop Code (`transport: \"desktop\"`) or Antigravity Desktop App (`transport: \"antigravity-desktop\"`) chats with exact sessionId/conversationId, title, workspace cwd, live status, uniqueness, pending undelivered count, and readiness without exposing unrelated chats.",
       annotations: { readOnlyHint: true },
       inputSchema: ListSessionsInputSchema.shape,
     },
@@ -185,9 +185,9 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
   server.registerTool(
     "bridge_session_read",
     {
-      title: "Read Allowlisted Existing Claude Desktop Code Session",
+      title: "Read Allowlisted Existing Desktop Session",
       description:
-        "Reads one allowlisted Claude Desktop Code chat by sessionId, cliSessionId, or unique title. Refuses ambiguous duplicate titles with candidate details so the operator can disambiguate before sending.",
+        "Reads one allowlisted Claude Desktop Code or Antigravity Desktop App chat by sessionId (conversation UUID for Antigravity), cliSessionId (Claude), or unique title. Refuses ambiguous duplicate titles with candidate details so the operator can disambiguate before sending.",
       annotations: { readOnlyHint: true },
       inputSchema: {
         targetId: z.string().min(1).max(64),
@@ -209,9 +209,9 @@ export function createBridgeMcpServer(service: BridgeService): McpServer {
   server.registerTool(
     "bridge_handoff_start_existing",
     {
-      title: "Start Handoff to Existing Claude Desktop Code Session",
+      title: "Start Handoff to Existing Desktop Session",
       description:
-        "Verifies an allowlisted open Claude Desktop Code chat by title/ID and expected workspace immediately before sending a task and optional local file paths at most once. Use `envelope` (default `profile: \"general\"`) for general code/research/coordination handoffs that settle on verified turn closure + observed Read/Write facts, or `designTask` / `profile: \"design\"` (with optional `designCanvas` for 'Yapılar -> Tasarım') to apply the Claude Design verifier profile. Never uses UI focus/keyboard/mouse/clipboard automation or broadens global permissions.",
+        "Verifies an allowlisted open Claude Desktop Code (`transport: \"desktop\"`) or Antigravity Desktop App (`transport: \"antigravity-desktop\"`) chat by title/ID and expected workspace immediately before sending a task in the background at most once. Pass `envelope` for general code/research/coordination handoffs (both Claude and Antigravity; Antigravity also supports multi-turn `bridge_handoff_continue`), or `designTask` / `profile: \"design\"` for Claude Design Canvas workflows. Never uses UI focus/keyboard/mouse/clipboard automation.",
       inputSchema: StartExistingHandoffBaseSchema.shape,
     },
     async (args) => {

@@ -8,10 +8,11 @@ Every `clawhandoff` release publishes the same verified commit across three sync
 
 ## 1. Version & Preflight Gates
 
-Keep these 5 version references identical (`X.Y.Z`):
+Keep these 6 version references identical (`X.Y.Z`):
 
 - `package.json`
 - `openclaw.plugin.json`
+- `plugins/clawhandoff-antigravity/plugin.json`
 - `src/version.ts` (`BRIDGE_VERSION`)
 - `templates/handoff-coordinator/package.json`
 - `templates/handoff-coordinator/CLAW.md` (`@mertbasar0/clawhandoff` dependency version)

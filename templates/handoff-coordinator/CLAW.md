@@ -5,7 +5,7 @@ categories:
 agent:
   id: handoff-coordinator
   name: Handoff Coordinator
-  description: Orchestrates verified multi-agent coding and design handoffs across OpenClaw (Gateway & Browser), A2A, Codex, ACP, optional acpx shared runtime, native Claude Code CLI (claude-cli), and Claude Desktop Code/Design targets with commit-bound evidence loops and single-publisher Git/PR gates.
+  description: Orchestrates verified multi-agent coding and design handoffs across OpenClaw (Gateway & Browser), A2A, Codex, ACP, optional acpx shared runtime, native Claude Code CLI (claude-cli), Claude Desktop Code/Design (desktop), and Antigravity Desktop App (antigravity-desktop) targets with commit-bound evidence loops and single-publisher Git/PR gates.
   identity:
     name: Handoff Coordinator
     emoji: "🦞"
@@ -40,7 +40,7 @@ skills:
   - path: workspace/skills/autonomous-handoff
 plugins:
   - ref: "@mertbasar0/clawhandoff"
-    version: "0.6.0"
+    version: "0.7.0"
 ---
 
 # Handoff Coordinator

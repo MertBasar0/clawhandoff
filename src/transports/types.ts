@@ -3,6 +3,7 @@ import type { GitHubReconciler } from "../github-reconciler.js";
 import type { BridgeStore } from "../store.js";
 import type {
   A2AObservedExtensionResult,
+  AntigravityDesktopObservedResult,
   BridgeConfig,
   BridgeTargetConfig,
   ClaudeCliObservedResult,
@@ -56,6 +57,7 @@ export interface TransportHostContext {
     a2aInputRequired?: boolean;
     a2aObserved?: A2AObservedExtensionResult;
     claudeCliObserved?: ClaudeCliObservedResult;
+    antigravityDesktopObserved?: AntigravityDesktopObservedResult;
     deliveryDiagnosis?: DeliveryDiagnosis;
   }): Promise<HandoffResultEnvelopeV2>;
   buildRunningOrUncertainResult(

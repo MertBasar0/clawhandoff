@@ -9,6 +9,10 @@ import {
   type ArtifactExtraction,
 } from "./artifact.js";
 import {
+  listAntigravityDesktopSessions,
+  readAntigravityDesktopSession,
+} from "./antigravity-desktop-session.js";
+import {
   normalizeDesignCanvasConfig,
   normalizeDesignFiles,
   normalizeDesignOutputDirectories,
@@ -68,6 +72,9 @@ import {
 import {
   BridgeError,
   type A2AObservedExtensionResult,
+  type AntigravityDesktopObservedResult,
+  type AntigravityDesktopTargetConfig,
+  type AntigravitySessionSummary,
   type ArtifactDeliveryContract,
   type ArtifactDeliveryResult,
   type BridgeConfig,
@@ -160,6 +167,10 @@ export class BridgeService {
   private readonly transportHost: TransportHostContext;
   private readonly inFlightMutations = new Set<string>();
   private readonly inFlightStarts = new Map<string, InFlightDesignStart>();
+  private readonly inFlightAntigravityStarts = new Map<
+    string,
+    { targetId: string; requestFingerprint: string; promise: Promise<HandoffResultEnvelopeV2> }
+  >();
 
   constructor(
     config: BridgeConfig,
@@ -349,10 +360,19 @@ export class BridgeService {
   async listSessions(params: {
     targetId: string;
     title?: string;
-  }): Promise<{ targetId: string; sessions: ClaudeSessionSummary[] }> {
+  }): Promise<{ targetId: string; sessions: Array<ClaudeSessionSummary | AntigravitySessionSummary> }> {
     const target = this.getTarget(params.targetId);
+    if (target.transport === "antigravity-desktop") {
+      return {
+        targetId: params.targetId,
+        sessions: listAntigravityDesktopSessions(target, { title: params.title }),
+      };
+    }
     if (target.transport !== "desktop" || target.provider !== "claude") {
-      throw new BridgeError("INVALID_INPUT", "Session discovery requires a Claude desktop target.");
+      throw new BridgeError(
+        "INVALID_INPUT",
+        "Session discovery requires a Claude desktop or Antigravity desktop target.",
+      );
     }
     return {
       targetId: params.targetId,
@@ -365,10 +385,20 @@ export class BridgeService {
     sessionId?: string;
     cliSessionId?: string;
     title?: string;
-  }): Promise<ClaudeSessionSummary> {
+  }): Promise<ClaudeSessionSummary | AntigravitySessionSummary> {
     const target = this.getTarget(params.targetId);
+    if (target.transport === "antigravity-desktop") {
+      return readAntigravityDesktopSession(target, {
+        sessionId: params.sessionId,
+        cliSessionId: params.cliSessionId,
+        title: params.title,
+      }).summary;
+    }
     if (target.transport !== "desktop" || target.provider !== "claude") {
-      throw new BridgeError("INVALID_INPUT", "Session inspection requires a Claude desktop target.");
+      throw new BridgeError(
+        "INVALID_INPUT",
+        "Session inspection requires a Claude desktop or Antigravity desktop target.",
+      );
     }
     return readClaudeDesktopSession(target, {
       sessionId: params.sessionId,
@@ -421,10 +451,10 @@ export class BridgeService {
       );
     }
     this.requireWriteScope(target, normalized, params.worktreeName);
-    if (target.transport === "desktop") {
+    if (target.transport === "desktop" || target.transport === "antigravity-desktop") {
       throw new BridgeError(
         "INVALID_INPUT",
-        "Existing Claude Desktop targets must be invoked via bridge_handoff_start_existing with an explicit existingSession selector.",
+        "Existing desktop targets must be invoked via bridge_handoff_start_existing with an explicit existingSession selector.",
       );
     }
     if ((target.transport === "browser" || target.transport === "a2a") && params.worktreeName) {
@@ -946,10 +976,13 @@ export class BridgeService {
     }
     const params = parsed.data;
     const target = this.getTarget(params.targetId);
+    if (target.transport === "antigravity-desktop") {
+      return await this.startExistingAntigravityHandoff(target, params);
+    }
     if (target.transport !== "desktop" || target.provider !== "claude") {
       throw new BridgeError(
         "INVALID_INPUT",
-        `Target "${params.targetId}" is not a Claude desktop target.`,
+        `Target "${params.targetId}" is not a Claude desktop or Antigravity desktop target.`,
       );
     }
 
@@ -1257,6 +1290,198 @@ export class BridgeService {
       handoffId,
       waitBudgetMs: params.waitBudgetMs,
     });
+  }
+
+  private async startExistingAntigravityHandoff(
+    target: AntigravityDesktopTargetConfig,
+    params: ReturnType<typeof StartExistingHandoffInputSchema.parse>,
+  ): Promise<HandoffResultEnvelopeV2> {
+    if (
+      params.designTask ||
+      params.designCanvas !== undefined ||
+      params.profile === "design" ||
+      (params.files && params.files.length > 0) ||
+      (params.outputFiles && params.outputFiles.length > 0) ||
+      (params.outputDirectories && params.outputDirectories.length > 0)
+    ) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        "Claude Design task/canvas/file options apply only to Claude desktop targets. Supply a HandoffEnvelopeV2 `envelope` for Antigravity desktop targets.",
+      );
+    }
+    if (!params.envelope) {
+      throw new BridgeError(
+        "INVALID_INPUT",
+        "Antigravity desktop handoffs require a HandoffEnvelopeV2 `envelope`.",
+      );
+    }
+    if (isArtifactMode(params.envelope.mode)) {
+      throw new BridgeError(
+        "INVALID_CONTRACT_CONFLICT",
+        `Mode "${params.envelope.mode}" requires a claude-cli target and bridge_handoff_start.`,
+      );
+    }
+
+    const envelope = validateAndNormalizeEnvelope(
+      {
+        ...params.envelope,
+        publisherOwner: params.envelope.publisherOwner ?? "none",
+      },
+      "none",
+    );
+    this.requireWriteScope(target, envelope);
+
+    const targetFp = targetFingerprint(target);
+    const reqFp = contractFingerprint({
+      targetId: params.targetId,
+      targetFp,
+      existingSession: params.existingSession,
+      envelope,
+    });
+    const requestId = envelope.requestId;
+
+    const active = this.inFlightAntigravityStarts.get(requestId);
+    if (active) {
+      if (active.targetId !== params.targetId || active.requestFingerprint !== reqFp) {
+        throw new BridgeError(
+          "INVALID_CONTRACT_CONFLICT",
+          `Concurrent call with requestId "${requestId}" carries a different Antigravity desktop target or contract.`,
+        );
+      }
+      return await active.promise;
+    }
+
+    const persisted = this.store.getSessionByRequestId(requestId);
+    if (persisted) {
+      if (persisted.targetId !== params.targetId || persisted.requestFingerprint !== reqFp) {
+        throw new BridgeError(
+          "INVALID_CONTRACT_CONFLICT",
+          `requestId "${requestId}" already belongs to a different target or contract (${persisted.handoffId}).`,
+        );
+      }
+      return await this.attachHandoff({
+        handoffId: persisted.handoffId,
+        waitBudgetMs: params.waitBudgetMs,
+      });
+    }
+
+    const promise = (async (): Promise<HandoffResultEnvelopeV2> => {
+      const { summary, transcriptPath } = readAntigravityDesktopSession(
+        target,
+        params.existingSession,
+      );
+      if (!summary.canSend || !transcriptPath) {
+        throw new BridgeError(
+          "TARGET_UNAVAILABLE",
+          `Cannot send to Antigravity Desktop chat "${summary.title}" (${summary.conversationId}): ${summary.sendBlockedReason ?? "not ready"}. Zero messages were sent.`,
+          `Verify "${summary.title}" (${summary.conversationId}) is open, uniquely titled, idle with zero pending undelivered messages, and that the clawhandoff-antigravity bridge sidecar is running.`,
+        );
+      }
+
+      const source = envelope.gitContext;
+      const immutable = envelope.mode === "publish_unchanged" || envelope.mode === "verify_only";
+      const expectedTreeSha =
+        source.expectedTreeSha ??
+        (immutable && source.pinnedSourceCommitSha
+          ? await this.resolveSourceTree(source, source.pinnedSourceCommitSha)
+          : undefined);
+      const envelopeWithTree: HandoffEnvelopeV2 = {
+        ...envelope,
+        gitContext: {
+          ...envelope.gitContext,
+          ...(expectedTreeSha ? { expectedTreeSha } : {}),
+        },
+      };
+
+      const handoffId = `hoff_${randomUUID()}`;
+      const turnId = `turn_${randomUUID()}`;
+      const idempotencyKey = `idem_${randomUUID()}`;
+      const now = new Date().toISOString();
+      const promptText = compileInitialHandoffPrompt({
+        handoffId,
+        turnId,
+        envelope: envelopeWithTree,
+      });
+      const remoteSessionKey = `antigravity-desktop:${summary.conversationId}`;
+
+      const sessionRecord: SessionRecord = {
+        handoffId,
+        requestId,
+        workspaceId: envelopeWithTree.workspaceId,
+        targetId: params.targetId,
+        title: envelopeWithTree.title,
+        mode: envelopeWithTree.mode,
+        publisherOwner: envelopeWithTree.publisherOwner,
+        repoId: envelopeWithTree.gitContext.repoId,
+        localRepoPath: envelopeWithTree.gitContext.localRepoPath,
+        remoteUrlOrPath: envelopeWithTree.gitContext.remoteUrlOrPath,
+        pinnedBaseCommitSha: envelopeWithTree.gitContext.pinnedBaseCommitSha,
+        pinnedSourceCommitSha: envelopeWithTree.gitContext.pinnedSourceCommitSha,
+        sourceRemoteRef: envelopeWithTree.gitContext.sourceRemoteRef,
+        expectedTreeSha,
+        lockedPaths: envelopeWithTree.gitContext.lockedPaths ?? [],
+        envelope: envelopeWithTree,
+        remoteSessionKey,
+        remoteSessionId: summary.conversationId,
+        targetFingerprint: targetFp,
+        requestFingerprint: reqFp,
+        existingSession: {
+          sessionId: summary.conversationId,
+          title: summary.title,
+          ...(summary.cwd ? { expectedCwd: summary.cwd } : {}),
+        },
+        lifecycleStatus: "running",
+        maxAutonomousTurns: null,
+        sameBlockerStreak: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      try {
+        this.store.createInitialIntent({
+          session: sessionRecord,
+          turn: {
+            turnId,
+            idempotencyKey,
+            promptText,
+            now,
+          },
+        });
+      } catch (err) {
+        const winner = this.store.getSessionByRequestId(requestId);
+        if (winner) {
+          if (winner.targetId !== params.targetId || winner.requestFingerprint !== reqFp) {
+            throw new BridgeError(
+              "INVALID_CONTRACT_CONFLICT",
+              `requestId "${requestId}" already belongs to a different target or contract (${winner.handoffId}).`,
+            );
+          }
+          return await this.attachHandoff({
+            handoffId: winner.handoffId,
+            waitBudgetMs: params.waitBudgetMs,
+          });
+        }
+        throw err;
+      }
+
+      return await this.attachHandoff({
+        handoffId,
+        waitBudgetMs: params.waitBudgetMs,
+      });
+    })();
+
+    this.inFlightAntigravityStarts.set(requestId, {
+      targetId: params.targetId,
+      requestFingerprint: reqFp,
+      promise,
+    });
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightAntigravityStarts.get(requestId)?.promise === promise) {
+        this.inFlightAntigravityStarts.delete(requestId);
+      }
+    }
   }
 
   /** Read one consistent local snapshot without contacting the target, Git, or GitHub. */
@@ -2085,6 +2310,7 @@ export class BridgeService {
     a2aInputRequired?: boolean;
     a2aObserved?: A2AObservedExtensionResult;
     claudeCliObserved?: ClaudeCliObservedResult;
+    antigravityDesktopObserved?: AntigravityDesktopObservedResult;
     deliveryDiagnosis?: DeliveryDiagnosis;
   }): Promise<HandoffResultEnvelopeV2> {
     const {
@@ -2094,6 +2320,7 @@ export class BridgeService {
       a2aInputRequired,
       a2aObserved,
       claudeCliObserved,
+      antigravityDesktopObserved,
       deliveryDiagnosis,
     } = params;
     const rawReply =
@@ -2123,6 +2350,7 @@ export class BridgeService {
         verificationNotes: [runFailedError],
         ...(a2aObserved ? { a2a: a2aObserved } : {}),
         ...(claudeCliObserved ? { claudeCli: claudeCliObserved } : {}),
+        ...(antigravityDesktopObserved ? { antigravityDesktop: antigravityDesktopObserved } : {}),
         ...(deliveryDiagnosis ? { deliveryDiagnosis } : {}),
       };
       const evalRes = evaluateOrchestratorDirective({
@@ -2174,6 +2402,7 @@ export class BridgeService {
     return await this.verifyCheckpoint(session, saved, {
       a2aObserved,
       claudeCliObserved,
+      antigravityDesktopObserved,
       deliveryDiagnosis,
     });
   }
@@ -2234,6 +2463,7 @@ export class BridgeService {
     extras?: {
       a2aObserved?: A2AObservedExtensionResult;
       claudeCliObserved?: ClaudeCliObservedResult;
+      antigravityDesktopObserved?: AntigravityDesktopObservedResult;
       deliveryDiagnosis?: DeliveryDiagnosis;
     },
   ): Promise<HandoffResultEnvelopeV2> {
@@ -2251,6 +2481,9 @@ export class BridgeService {
       }
       if (extras?.claudeCliObserved) {
         observed = { ...observed, claudeCli: extras.claudeCliObserved };
+      }
+      if (extras?.antigravityDesktopObserved) {
+        observed = { ...observed, antigravityDesktop: extras.antigravityDesktopObserved };
       }
       if (extras?.deliveryDiagnosis) {
         observed = { ...observed, deliveryDiagnosis: extras.deliveryDiagnosis };

@@ -93,6 +93,38 @@ export {
   senderStopSchema,
   writeFirstSenderStop,
 } from "./claude-sender-stop.js";
+export {
+  buildAntigravityObservedMeta,
+  bundledAntigravityPluginSourceDir,
+  captureAntigravityBaseline,
+  countPendingUndeliveredMessages,
+  decodeWorkspaceFileUri,
+  DEFAULT_ANTIGRAVITY_SENDER_TIMEOUT_MS,
+  DEFAULT_ANTIGRAVITY_SIDECAR_ID,
+  DEFAULT_ANTIGRAVITY_STALE_HEARTBEAT_MS,
+  DEFAULT_ANTIGRAVITY_WAKE_GRACE_MS,
+  enqueueAntigravitySidecarDispatch,
+  extractHighPrioritySystemMessageContent,
+  inspectAntigravityExecutorError,
+  inspectAntigravityMailbox,
+  inspectAntigravitySidecarHealth,
+  installAntigravityCompanionPlugin,
+  listAntigravityDesktopSessions,
+  locateAntigravityTranscriptPath,
+  observeAntigravityTranscriptTurn,
+  parseAntigravityTurnDispatchRecord,
+  readAntigravityDesktopSession,
+  readAntigravitySidecarResult,
+  resolveAntigravityAppDir,
+  resolveAntigravitySidecarDataDir,
+  resolveAntigravitySidecarId,
+  type AntigravityMailboxSnapshot,
+  type AntigravitySidecarHealth,
+  type AntigravitySidecarResultFile,
+  type AntigravityTranscriptBaseline,
+  type AntigravityTranscriptObservation,
+  type AntigravityTurnDispatchRecord,
+} from "./antigravity-desktop-session.js";
 export * from "./transports/index.js";
 export * from "./verifiers/index.js";
 export * from "./types.js";

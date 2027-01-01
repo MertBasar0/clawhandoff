@@ -4,6 +4,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { BridgeService } from "./bridge-service.js";
+import {
+  DEFAULT_ANTIGRAVITY_SIDECAR_ID,
+  inspectAntigravitySidecarHealth,
+  installAntigravityCompanionPlugin,
+} from "./antigravity-desktop-session.js";
 import { buildClaudeReceiverPolicy } from "./claude-receiver-hook.js";
 import { loadBridgeConfig } from "./config.js";
 import { createBridgeMcpServer } from "./mcp-server.js";
@@ -243,6 +248,128 @@ async function runCliCommand(command: string, args: readonly string[]): Promise<
     return true;
   }
 
+  if (command === "antigravity-plugin") {
+    const action = args[0] ?? "status";
+    const rest = args.slice(1);
+    const pluginsDir = getFlag(rest, "--plugins-dir");
+    const antigravityDir = getFlag(rest, "--antigravity-dir");
+    const sidecarDataDir = getFlag(rest, "--sidecar-data-dir");
+    const sidecarId = getFlag(rest, "--sidecar-id") ?? DEFAULT_ANTIGRAVITY_SIDECAR_ID;
+
+    if (action === "install") {
+      const installed = installAntigravityCompanionPlugin({
+        ...(pluginsDir ? { targetPluginsDir: pluginsDir } : {}),
+      });
+      const sidecarHealth = inspectAntigravitySidecarHealth({
+        antigravityDir,
+        sidecarId,
+        sidecarDataDir,
+      });
+      process.stdout.write(
+        JSON.stringify(
+          {
+            installed: true,
+            ...installed,
+            sidecarHealth,
+          },
+          null,
+          2,
+        ) + "\n",
+      );
+      return true;
+    }
+
+    if (action === "status") {
+      const sidecarHealth = inspectAntigravitySidecarHealth({
+        antigravityDir,
+        sidecarId,
+        sidecarDataDir,
+      });
+      process.stdout.write(JSON.stringify({ sidecarHealth }, null, 2) + "\n");
+      return true;
+    }
+
+    throw new Error(
+      "Usage: clawhandoff antigravity-plugin <install|status> [--plugins-dir <dir>] [--antigravity-dir <dir>] [--sidecar-data-dir <dir>]",
+    );
+  }
+
+  if (command === "antigravity-send") {
+    const configPath = getFlag(args, "--config");
+    const taskFile = getFlag(args, "--task");
+    const waitBudgetMs = parseWaitMs(args);
+    let payload: unknown;
+
+    if (taskFile) {
+      const raw = JSON.parse(readFileSync(taskFile, "utf8")) as Record<string, unknown>;
+      payload = waitBudgetMs !== undefined ? { ...raw, waitBudgetMs } : raw;
+    } else {
+      const targetId = getFlag(args, "--target");
+      const requestId = getFlag(args, "--request-id");
+      const sessionId = getFlag(args, "--session-id") ?? getFlag(args, "--conversation-id");
+      const title = getFlag(args, "--title");
+      const expectedCwd = getFlag(args, "--expected-cwd");
+      const outcomeArg = getFlag(args, "--outcome") ?? getFlag(args, "--brief");
+      const outcomeFile = getFlag(args, "--outcome-file") ?? getFlag(args, "--brief-file");
+      const taskTitle = getFlag(args, "--task-title") ?? "Antigravity Desktop Handoff";
+      const workspaceId = getFlag(args, "--workspace-id") ?? expectedCwd ?? "antigravity-desktop";
+      const repoId = getFlag(args, "--repo-id") ?? "local/antigravity-desktop";
+      const baseSha = getFlag(args, "--base-sha") ?? "0".repeat(40);
+      const mode = getFlag(args, "--mode") ?? "investigate";
+      const criteria = getFlags(args, "--criterion");
+      const outcome = outcomeFile ? readFileSync(outcomeFile, "utf8") : outcomeArg;
+
+      if (!targetId || !requestId || !outcome || (!sessionId && !title)) {
+        throw new Error(
+          "Usage: clawhandoff antigravity-send --config <config.json> (--task <task.json> | --target <targetId> --request-id <id> (--session-id <uuid> | --title <title>) (--outcome <text> | --outcome-file <path>) [--task-title <title>] [--mode <investigate|implement>] [--criterion <text> ...]) [--wait-ms <ms>]",
+        );
+      }
+
+      payload = {
+        targetId,
+        existingSession: {
+          ...(sessionId ? { sessionId } : {}),
+          ...(title ? { title } : {}),
+          ...(expectedCwd ? { expectedCwd } : {}),
+        },
+        envelope: {
+          schemaVersion: "0.2",
+          requestId,
+          workspaceId,
+          title: taskTitle,
+          outcome,
+          mode,
+          publisherOwner: "none",
+          gitContext: {
+            repoId,
+            pinnedBaseCommitSha: baseSha,
+          },
+          requestedCapabilities: {
+            allowCodeEdit: mode === "implement",
+            allowBranchPush: false,
+            allowManagedPublishStage: false,
+          },
+          advisoryInstructions: [],
+          priorEvidence: [],
+          acceptanceCriteria:
+            criteria.length > 0
+              ? criteria
+              : ["Respond accurately in the existing Antigravity Desktop conversation without UI focus disruption."],
+        },
+        ...(waitBudgetMs !== undefined ? { waitBudgetMs } : {}),
+      };
+    }
+
+    const service = new BridgeService(loadBridgeConfig(configPath));
+    try {
+      const result = await service.startExistingHandoff(payload);
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+    } finally {
+      await service.close();
+    }
+    return true;
+  }
+
   return false;
 }
 
@@ -252,7 +379,7 @@ async function main(): Promise<void> {
     const handled = await runCliCommand(argv[0], argv.slice(1));
     if (handled) return;
     throw new Error(
-      `Unknown subcommand "${argv[0]}". Supported commands: sessions-list, session-read, claude-design-send, handoff-attach, handoff-inspect, receiver-hook (or run without a subcommand to start the MCP stdio server).`,
+      `Unknown subcommand "${argv[0]}". Supported commands: sessions-list, session-read, claude-design-send, antigravity-plugin, antigravity-send, handoff-attach, handoff-inspect, receiver-hook (or run without a subcommand to start the MCP stdio server).`,
     );
   }
 

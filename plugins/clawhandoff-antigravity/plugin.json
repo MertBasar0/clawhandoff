@@ -1,0 +1,17 @@
+{
+  "name": "clawhandoff-antigravity",
+  "displayName": "ClawHandoff Antigravity Desktop Bridge",
+  "version": "0.7.0",
+  "description": "Companion Antigravity App sidecar bridge that delivers allowlisted ClawHandoff background tasks to existing idle desktop conversations via agentapi send-message without stealing window focus.",
+  "author": {
+    "name": "Mert Basar",
+    "url": "https://github.com/MertBasar0/clawhandoff"
+  },
+  "homepage": "https://github.com/MertBasar0/clawhandoff",
+  "repository": "https://github.com/MertBasar0/clawhandoff",
+  "suggestedPrompts": [
+    "Check ClawHandoff Antigravity desktop bridge status",
+    "List allowlisted Antigravity desktop conversations for handoff",
+    "Explain how ClawHandoff wakes idle Antigravity conversations in the background"
+  ]
+}

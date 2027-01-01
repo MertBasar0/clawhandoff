@@ -281,7 +281,7 @@ export const ExistingSessionSelectorSchema = z
   })
   .strict()
   .refine((v) => Boolean(v.sessionId || v.cliSessionId || v.title), {
-    message: "Select an existing Claude Desktop chat by title, sessionId, or cliSessionId.",
+    message: "Select an existing desktop chat by title, sessionId, or cliSessionId.",
   });
 
 export const DesignFileInputSchema = z.union([

@@ -5,6 +5,7 @@ import { normalizeA2ABaseUrl, parseBrowserSessionRoute } from "./config.js";
 
 export function inferTransportFromSessionKey(remoteSessionKey?: string): TargetTransport {
   const key = remoteSessionKey ?? "";
+  if (key.startsWith("antigravity-desktop:")) return "antigravity-desktop";
   if (key.startsWith("desktop:")) return "desktop";
   if (key.startsWith("claude-cli:")) return "claude-cli";
   if (key.startsWith("browser:")) return "browser";
@@ -34,6 +35,16 @@ export function targetFingerprint(target: BridgeTargetConfig): string {
   if (target.transport === "claude-cli") {
     normalized.executable = resolve(target.executable);
     if (target.cwd) normalized.cwd = resolve(target.cwd);
+  }
+  if (target.transport === "antigravity-desktop") {
+    normalized.allowedConversationIds = [
+      ...new Set(target.allowedConversationIds.map((id) => id.trim().toLowerCase())),
+    ].sort();
+    if (target.antigravityDir) normalized.antigravityDir = resolve(target.antigravityDir);
+    if (target.sidecarDataDir) normalized.sidecarDataDir = resolve(target.sidecarDataDir);
+    if (target.allowedWorkspaces) {
+      normalized.allowedWorkspaces = target.allowedWorkspaces.map((ws) => resolve(ws)).sort();
+    }
   }
   if (target.transport === "codex" || target.transport === "acp" || target.transport === "acpx") {
     normalized.cwd = resolve(target.cwd ?? process.cwd());

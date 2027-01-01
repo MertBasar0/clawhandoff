@@ -73,7 +73,8 @@ export type TargetTransport =
   | "acp"
   | "acpx"
   | "desktop"
-  | "claude-cli";
+  | "claude-cli"
+  | "antigravity-desktop";
 
 export interface GatewayTargetConfig {
   transport?: "gateway";
@@ -269,6 +270,73 @@ export interface ClaudeCliTargetConfig {
   rpcTimeoutMs?: number;
 }
 
+export interface AntigravityDesktopTargetConfig {
+  transport: "antigravity-desktop";
+  targetId: string;
+  /** Explicit allowlist of Antigravity Desktop conversation UUIDs. */
+  allowedConversationIds: string[];
+  /** Optional Antigravity app data root (defaults to ~/.gemini/antigravity; supports WSL /mnt/c/... and test fixtures). */
+  antigravityDir?: string;
+  /** Optional companion plugin sidecar ID (defaults to "clawhandoff-antigravity/bridge"). */
+  sidecarId?: string;
+  /** Optional explicit sidecar data directory override (defaults to <antigravityDir>/sidecar_data/<sidecarId>/data). */
+  sidecarDataDir?: string;
+  /** Optional allowlist of canonical workspace roots for target conversations. */
+  allowedWorkspaces?: string[];
+  /** Maximum sidecar heartbeat age in ms before marking sidecar unhealthy (default 20_000). */
+  staleHeartbeatMs?: number;
+  /** Milliseconds a dispatched message may stay undelivered on an idle chat before reporting a wake stall (default 8_000). */
+  wakeGraceMs?: number;
+  /** Sidecar dispatch confirmation deadline in ms (default 20_000, max 120_000). */
+  senderTimeoutMs?: number;
+  rpcTimeoutMs?: number;
+}
+
+export interface AntigravitySessionSummary {
+  provider: "antigravity";
+  sessionId: string;
+  conversationId: string;
+  projectId: string;
+  title: string;
+  cwd: string;
+  workspacePaths: string[];
+  workspaceUris: string[];
+  live: boolean;
+  liveStatus: "idle" | "busy" | "offline";
+  rawStatus: string;
+  stepCount: number;
+  pendingUndeliveredCount: number;
+  lastModifiedTime: string;
+  titleUnique: boolean;
+  titleCollisionCount: number;
+  revision: string;
+  sidecarHealthy: boolean;
+  canSend: boolean;
+  sendBlockedReason?: string;
+}
+
+export interface AntigravityDesktopObservedResult {
+  conversationId: string;
+  projectId: string;
+  title: string;
+  sidecarId: string;
+  dispatchId: string;
+  mailboxState: "not_observed" | "pending_undelivered" | "read";
+  messageId?: string;
+  messageTimestamp?: string;
+  nativeTurnRange?: {
+    startStepIndex: number;
+    endStepIndex: number;
+  };
+  toolsUsedCount?: number;
+  model?: string;
+  executorError?: {
+    stepIndex: number;
+    modelKey?: string;
+    summary: string;
+  };
+}
+
 export type BridgeTargetConfig =
   | GatewayTargetConfig
   | BrowserTargetConfig
@@ -277,7 +345,8 @@ export type BridgeTargetConfig =
   | AcpTargetConfig
   | AcpxTargetConfig
   | ClaudeDesktopTargetConfig
-  | ClaudeCliTargetConfig;
+  | ClaudeCliTargetConfig
+  | AntigravityDesktopTargetConfig;
 
 export interface BridgeConfig {
   /** Resolved by the config loader when loaded from a JSON file. */
@@ -411,6 +480,7 @@ export interface ObservedResult {
   verificationNotes?: string[];
   claudeDesign?: ClaudeDesignObservedResult;
   claudeCli?: ClaudeCliObservedResult;
+  antigravityDesktop?: AntigravityDesktopObservedResult;
   a2a?: A2AObservedExtensionResult;
   deliveryDiagnosis?: DeliveryDiagnosis;
   /** The exact bytes the bridge extracted from a produce_artifact reply. */
@@ -564,6 +634,19 @@ export interface DesktopPreflightSummary {
   sessions: DesktopSessionReadiness[];
 }
 
+export interface AntigravityPreflightSummary {
+  sidecarHealthy: boolean;
+  sidecarId: string;
+  sidecarDataDir: string;
+  sidecarPid?: number;
+  heartbeatAgeMs?: number;
+  sidecarIssue?: string;
+  allowlistedCount: number;
+  liveIdleCount: number;
+  sendReadyCount: number;
+  sessions: AntigravitySessionSummary[];
+}
+
 export interface PreflightResult {
   targetId: string;
   transport?: TargetTransport;
@@ -584,6 +667,7 @@ export interface PreflightResult {
     negotiatedExtensions?: string[];
   };
   desktopReadiness?: DesktopPreflightSummary;
+  antigravityReadiness?: AntigravityPreflightSummary;
   rivalPullRequests: RivalPrWarning[];
   remediation?: string;
 }

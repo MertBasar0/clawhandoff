@@ -297,13 +297,23 @@ export class BridgeStore {
 
   // An existing browser or desktop chat has one shared conversation serialized across handoffs.
   private assertBrowserChatIdle(key: string | undefined, ownHandoffId: string): void {
-    if (!key?.startsWith("browser:") && !key?.startsWith("desktop:")) return;
+    if (
+      !key?.startsWith("browser:") &&
+      !key?.startsWith("desktop:") &&
+      !key?.startsWith("antigravity-desktop:")
+    ) {
+      return;
+    }
     const active = this.db.prepare(
       `SELECT handoff_id FROM handoff_sessions WHERE remote_session_key = ? AND handoff_id != ?
        AND lifecycle_status IN ('running', 'uncertain') LIMIT 1`,
     ).get(key, ownHandoffId);
     if (active) {
-      const label = key.startsWith("desktop:") ? "Desktop chat" : "Browser chat";
+      const label = key.startsWith("antigravity-desktop:")
+        ? "Antigravity desktop chat"
+        : key.startsWith("desktop:")
+          ? "Desktop chat"
+          : "Browser chat";
       throw new BridgeError(
         "BUSY_ACTIVE_TURN",
         `${label} already has an unfinished turn. Attach to handoff "${active.handoff_id}" first.`,

@@ -256,9 +256,37 @@ const ClaudeCliTargetSchema = z
   })
   .strict();
 
+const AntigravityDesktopTargetSchema = z
+  .object({
+    transport: z.literal("antigravity-desktop"),
+    targetId: z.string().min(1),
+    allowedConversationIds: z
+      .array(
+        z
+          .string()
+          .trim()
+          .regex(
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+            "Supply valid Antigravity conversation UUIDs in allowedConversationIds.",
+          ),
+      )
+      .min(1)
+      .max(128),
+    antigravityDir: z.string().min(1).refine(isAbsolute, "Supply an absolute antigravityDir path.").optional(),
+    sidecarId: z.string().regex(/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)?$/).optional(),
+    sidecarDataDir: z.string().min(1).refine(isAbsolute, "Supply an absolute sidecarDataDir path.").optional(),
+    allowedWorkspaces: z.array(z.string().min(1)).max(32).optional(),
+    staleHeartbeatMs: z.number().int().min(1_000).max(600_000).optional(),
+    wakeGraceMs: z.number().int().min(500).max(120_000).optional(),
+    senderTimeoutMs: z.number().int().min(1_000).max(120_000).optional(),
+    rpcTimeoutMs: z.number().int().min(1_000).max(300_000).optional(),
+  })
+  .strict();
+
 const BridgeTargetSchema: z.ZodType<BridgeTargetConfig, z.ZodTypeDef, unknown> = z.union([
   ClaudeDesktopTargetSchema,
   ClaudeCliTargetSchema,
+  AntigravityDesktopTargetSchema,
   BrowserTargetSchema,
   A2ATargetSchema,
   CodexTargetSchema,

@@ -15,6 +15,7 @@ function readText(relPath) {
 
 const pkg = readJson("package.json");
 const pluginManifest = readJson("openclaw.plugin.json");
+const antigravityPluginManifest = readJson("plugins/clawhandoff-antigravity/plugin.json");
 const templatePkg = readJson("templates/handoff-coordinator/package.json");
 const versionTs = readText("src/version.ts");
 const templateClaw = readText("templates/handoff-coordinator/CLAW.md");
@@ -28,6 +29,7 @@ const version = pkg.version;
 const versions = {
   "package.json": pkg.version,
   "openclaw.plugin.json": pluginManifest.version,
+  "plugins/clawhandoff-antigravity/plugin.json": antigravityPluginManifest.version,
   "src/version.ts": versionTsMatch?.[1] ?? "<missing>",
   "templates/handoff-coordinator/package.json": templatePkg.version,
   "templates/handoff-coordinator/CLAW.md": templateClawMatch?.[1] ?? "<missing>",
@@ -74,7 +76,7 @@ if (errors.length > 0) {
 }
 
 console.log(`release:check PASS (v${version})`);
-console.log(`  versions: ${Object.keys(versions).length}/5 synced -> ${version}`);
+console.log(`  versions: ${Object.keys(versions).length}/6 synced -> ${version}`);
 console.log(`  publishConfig.access: ${pkg.publishConfig.access}`);
 console.log(`  dependencies: ${deps.join(", ")}`);
 console.log("  skills sync: OK");
