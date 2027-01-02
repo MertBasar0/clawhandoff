@@ -744,6 +744,68 @@ function verifyPeerInputRow(
   return { ok: true, msgId: msgIdParsed.data, permissionMode: perm };
 }
 
+const preservedTurn = z.object({
+  trigger: z.literal("auto"),
+  preservedSegment: z.object({ headUuid: uuid, tailUuid: uuid, anchorUuid: uuid }),
+});
+const turnPosition = z.object({ promptIndex: z.number().int(), turnIndex: z.number().int() });
+
+/**
+ * Auto-compaction starts a new physical root. Only bridge it if the preserved
+ * segment is on this peer's lineage and its anchor is the matching internal
+ * summary. The logical parent can point outside the persisted segment.
+ */
+function compactLink(
+  rows: NativeRow[], index: number, input: NativeRow,
+  descends: (child: string, ancestor: string) => boolean,
+): { parent: string; summary: NativeRow } | undefined {
+  const boundary = rows[index]!;
+  const metadata = preservedTurn.safeParse(boundary.compactMetadata);
+  const position = turnPosition.safeParse(input.turnPosition);
+  if (boundary.parentUuid !== null || !metadata.success || !position.success ||
+      !input.turnPromptId || input.promptId !== input.turnPromptId || input.turnOrigin !== "peer") return;
+  const { headUuid, tailUuid, anchorUuid } = metadata.data.preservedSegment;
+  if (tailUuid !== rows[index - 1]?.uuid ||
+      !descends(tailUuid, headUuid) || !descends(headUuid, input.uuid)) return;
+
+  let parent = boundary.uuid;
+  for (let i = index + 1; i < rows.length; i++) {
+    const row = rows[i]!;
+    if (row.parentUuid !== parent) return;
+    if (row.type === "attachment") {
+      parent = row.uuid;
+      continue;
+    }
+    const anchor = turnPosition.safeParse(row.turnPosition);
+    if (row.uuid !== anchorUuid || row.type !== "user" || row.origin ||
+        row.isCompactSummary !== true || row.isVisibleInTranscriptOnly !== true ||
+        row.turnOrigin !== "peer" || row.turnPromptId !== input.turnPromptId ||
+        row.promptId !== input.turnPromptId || typeof row.message?.content !== "string" ||
+        !anchor.success || anchor.data.promptIndex !== position.data.promptIndex ||
+        anchor.data.turnIndex !== position.data.turnIndex) return;
+    return { parent: tailUuid, summary: row };
+  }
+}
+
+// Desktop can insert an internal companion note after a thinking-only
+// response. Never discard a text answer or a tool block as part of that note.
+function terminalRows(tail: NativeRow[], turnId: string | undefined): NativeRow[] {
+  const ends: NativeRow[] = [];
+  for (const row of tail) {
+    if (row.type === "assistant" && row.message?.stop_reason === "end_turn") ends.push(row);
+    if (!ends.length || !turnId || row.type !== "user" || row.origin || row.isMeta !== true ||
+        row.turnCompanion !== true || row.ownNote !== true || row.promptId !== turnId ||
+        row.parentUuid !== ends.at(-1)!.uuid || typeof row.message?.content !== "string") continue;
+    const first = ends[0]!;
+    if (first.requestId && first.message?.id && ends.every((r, i) =>
+      r.requestId === first.requestId && r.message?.id === first.message?.id &&
+      r.apiBlockIndex === i && (!i || r.parentUuid === ends[i - 1]!.uuid) &&
+      blocks(r).length === 1 && blocks(r)[0]?.type === "thinking"
+    )) ends.length = 0;
+  }
+  return ends;
+}
+
 /**
  * Incrementally analyzes a Claude Desktop Code transcript suffix for a general design handoff.
  * Separately verifies request visibility, per-file recipient tool evidence, concrete design start,
@@ -821,12 +883,10 @@ export function analyzeClaudeDesignTurn(
     rows.push(parsed.data);
   }
 
-  const externalUserRows = rows.filter(
-    (r) =>
-      r.type === "user" &&
-      !blocks(r).some((b) => b.type === "tool_result") &&
-      (!r.isMeta || Boolean(r.origin)),
-  );
+  const isExternalUser = (r: NativeRow) =>
+    r.type === "user" && !blocks(r).some((b) => b.type === "tool_result") &&
+    (!r.isMeta || Boolean(r.origin));
+  const externalUserRows = rows.filter(isExternalUser);
 
   // Locate the exact peer input row matching our request.
   const matchingInputs: Array<{ row: NativeRow; msgId: string; permissionMode?: string }> = [];
@@ -879,35 +939,39 @@ export function analyzeClaudeDesignTurn(
   const input = matched.row;
   const inputIdx = rows.indexOf(input);
 
-  // Bound this turn strictly: ignore rows BEFORE input and rows AT/AFTER the next external user turn.
-  const nextExternalUser = rows
-    .slice(inputIdx + 1)
-    .find(
-      (r) =>
-        r.type === "user" &&
-        !blocks(r).some((b) => b.type === "tool_result") &&
-        (!r.isMeta || Boolean(r.origin)),
-    );
-  const boundaryIdx = nextExternalUser ? rows.indexOf(nextExternalUser) : rows.length;
-  const rawTail = rows.slice(inputIdx + 1, boundaryIdx);
-
-  // Build strict direct lineage from `input.uuid`. Disconnected rows never contribute evidence!
+  // Bound evidence to the connected peer turn. A real external user row
+  // always ends it, including when the new row is on a different branch.
   const connected = new Set<string>([input.uuid]);
   const tail: NativeRow[] = [];
-  const parents = new Map<string, string | null>();
-  for (const r of rawTail) {
-    if (r.parentUuid && connected.has(r.parentUuid)) {
-      connected.add(r.uuid);
-      parents.set(r.uuid, r.parentUuid);
-      tail.push(r);
-    }
-  }
-
+  const parents = new Map<string, string>();
   const descends = (child: string, ancestor: string): boolean => {
-    let cursor: string | null | undefined = child;
+    let cursor: string | undefined = child;
     while (cursor && cursor !== ancestor) cursor = parents.get(cursor);
     return cursor === ancestor;
   };
+
+  let nextExternalUser: NativeRow | undefined;
+  let internalSummary: NativeRow | undefined;
+  for (let i = inputIdx + 1; i < rows.length; i++) {
+    const r = rows[i]!;
+    if (r !== internalSummary && isExternalUser(r)) {
+      nextExternalUser = r;
+      break;
+    }
+    let parent = r.parentUuid;
+    if (r.type === "system" && r.subtype === "compact_boundary") {
+      const link = compactLink(rows, i, input, descends);
+      if (link) {
+        parent = link.parent;
+        internalSummary = link.summary;
+      }
+    }
+    if (parent && connected.has(parent)) {
+      connected.add(r.uuid);
+      parents.set(r.uuid, parent);
+      tail.push(r);
+    }
+  }
 
   // Enforce consistent turnPromptId across the turn when present.
   const turnPromptIds = new Set<string>(
@@ -942,7 +1006,7 @@ export function analyzeClaudeDesignTurn(
   );
 
   // Check turn closure candidates.
-  const endRows = tail.filter((r) => r.type === "assistant" && r.message?.stop_reason === "end_turn");
+  const endRows = terminalRows(tail, canonicalTurnId);
   const stopRows = tail.filter((r) => r.type === "system" && r.subtype === "stop_hook_summary");
 
   let turnClosed = false;
@@ -962,6 +1026,11 @@ export function analyzeClaudeDesignTurn(
       if (textRows.length === 1) {
         const candidateFinal = textRows[0]!;
         const candidateStop = stopRows[0]!;
+        // Some Desktop releases insert a prompt snapshot between the answer and stop.
+        const stopParent = tail.find(r => r.uuid === candidateStop.parentUuid);
+        const answerParent = stopParent?.type === "attachment" &&
+          z.object({ type: z.literal("prompt_snapshot") }).safeParse(stopParent.attachment).success
+          ? stopParent.parentUuid : candidateStop.parentUuid;
         const cleanStop =
           stopRows.length === 1 &&
           descends(candidateTerminal.uuid, candidateFinal.uuid) &&
@@ -969,7 +1038,7 @@ export function analyzeClaudeDesignTurn(
             .slice(tail.indexOf(candidateTerminal) + 1)
             .every((r) => r.type !== "assistant" && r.type !== "user") &&
           tail.indexOf(candidateStop) > tail.indexOf(candidateTerminal) &&
-          [candidateTerminal.uuid, candidateFinal.uuid].includes(candidateStop.parentUuid!) &&
+          [candidateTerminal.uuid, candidateFinal.uuid].includes(answerParent!) &&
           candidateStop.preventedContinuation === false &&
           Array.isArray(candidateStop.hookErrors) &&
           candidateStop.hookErrors.length === 0;

@@ -2558,3 +2558,38 @@ test("claude desktop preflight reports live/dormant state, permissionMode, inbou
     dormantLab.cleanup();
   }
 });
+
+test("Desktop reattach recovers a verified peer after an unreadable transcript without resending", async () => {
+  const lab = createDesignLab();
+  let svc = new BridgeService(lab.config);
+  try {
+    const started = await svc.startExistingHandoff({
+      targetId: "claude-design",
+      existingSession: { title: lab.chatA.title, expectedCwd: lab.workspaceA },
+      designTask: { requestId: "recover-observation", brief: "Review the layout", files: [] },
+      waitBudgetMs: 0,
+    });
+    const sent = lab.readFakeState().sends[0]!;
+    const ids = { handoffId: started.handoffId, expectedTurnId: started.turnId, waitBudgetMs: 0 };
+    const file = lab.chatA.transcriptFile;
+    const peer = lab.appendPeerTurnStart(lab.chatA, sent.msgId, sent.body);
+    const good = readFileSync(file);
+    appendFileSync(file, "malformed row\n");
+    assert.equal((await svc.attachHandoff(ids)).lifecycleStatus, "uncertain");
+    await svc.close();
+    svc = new BridgeService(lab.config);
+    writeFileSync(file, good.subarray(0, good.length - 1));
+    assert.equal((await svc.attachHandoff(ids)).lifecycleStatus, "uncertain", "partial row and receipt alone cannot recover");
+    writeFileSync(file, good);
+    const active = await svc.attachHandoff(ids);
+    assert.equal(active.lifecycleStatus, "running");
+    assert.equal(active.dispatchState, "dispatched");
+    assert.equal(active.observed.claudeDesign?.milestones.requestVisibleInReceiver.inputRowUuid, peer.inputUuid);
+    lab.appendAssistantClose(lab.chatA, peer.inputUuid, peer.turnId, "Review complete");
+    assert.equal((await svc.attachHandoff(ids)).lifecycleStatus, "settled");
+    assert.equal(lab.readFakeState().sends.length, 1);
+  } finally {
+    await svc.close();
+    lab.cleanup();
+  }
+});

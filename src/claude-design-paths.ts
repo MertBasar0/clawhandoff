@@ -311,34 +311,47 @@ export function normalizeDesignFiles(
 export function stableReadFile(
   filePath: string,
   limit = 4 * 1024 * 1024,
+  mode: "strict" | "receiver-transcript" = "strict",
 ): { bytes: Buffer; identity: string; realPath: string } {
   const realPath = realpathSync.native(filePath);
   const fd = openSync(realPath, "r");
   try {
-    const s = fstatSync(fd, { bigint: true });
-    const named = lstatSync(realPath, { bigint: true });
-    assert(
-      s.isFile() && s.dev === named.dev && s.ino === named.ino && s.size <= BigInt(limit),
-      `Untrusted or oversized file: ${filePath}`,
-    );
-    const bytes = Buffer.alloc(Number(s.size));
-    let offset = 0;
-    while (offset < bytes.length) {
-      const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
-      assert(count > 0, "File shrank during read");
-      offset += count;
+    let previous: Buffer | undefined;
+    for (let attempt = 0; ; attempt++) {
+      const s = fstatSync(fd, { bigint: true });
+      const named = lstatSync(realPath, { bigint: true });
+      assert(
+        s.isFile() && s.dev === named.dev && s.ino === named.ino && s.size <= BigInt(limit),
+        `Untrusted or oversized file: ${filePath}`,
+      );
+      const bytes = Buffer.alloc(Number(s.size));
+      let offset = 0;
+      while (offset < bytes.length) {
+        const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+        assert(count > 0, "File shrank during read");
+        offset += count;
+      }
+      const end = fstatSync(fd, { bigint: true });
+      const current = lstatSync(realPath, { bigint: true });
+      assert(current.dev === s.dev && current.ino === s.ino, "File changed during read");
+      if (previous) {
+        assert(bytes.length > previous.length && bytes.subarray(0, previous.length).equals(previous),
+          "File changed during read");
+      }
+      // A busy receiver may append between the two stats. Never accept that
+      // sample: reread the same descriptor and require an unchanged prefix.
+      if (mode === "receiver-transcript" && end.size > s.size && attempt < 2) {
+        previous = bytes;
+        continue;
+      }
+      assert(
+        end.size === s.size &&
+          end.mtimeNs === s.mtimeNs &&
+          end.ctimeNs === s.ctimeNs,
+        "File changed during read",
+      );
+      return { bytes, identity: `${s.dev}/${s.ino}`, realPath };
     }
-    const end = fstatSync(fd, { bigint: true });
-    const current = lstatSync(realPath, { bigint: true });
-    assert(
-      end.size === s.size &&
-        end.mtimeNs === s.mtimeNs &&
-        end.ctimeNs === s.ctimeNs &&
-        current.dev === s.dev &&
-        current.ino === s.ino,
-      "File changed during read",
-    );
-    return { bytes, identity: `${s.dev}/${s.ino}`, realPath };
   } finally {
     closeSync(fd);
   }

@@ -253,17 +253,23 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
       transcriptFile,
     };
 
-    const recordDispatchIfNeeded = (providerMessageId?: string) => {
+    const recordDispatchIfNeeded = (observation: ClaudeDesignObservationResult) => {
+      const { providerMessageId } = observation;
+      if (!providerMessageId) return;
       const currentTurn = ctx.requireLatestTurn(handoffId);
-      if (!currentTurn.runId && (providerMessageId || currentTurn.dispatchState === "uncertain")) {
+      const runId = `claude-design:${providerMessageId}`;
+      // A receipt alone cannot clear uncertainty. Require a clean observation
+      // of the same peer message before recovering an already recorded run.
+      const recovered = currentTurn.dispatchState === "uncertain" &&
+        currentTurn.runId === runId && observation.state === "pending" &&
+        observation.observed.milestones.requestVisibleInReceiver.observed;
+      if (!currentTurn.runId || recovered) {
         ctx.store.recordDispatched({
           handoffId,
           turnId,
           remoteSessionKey: session.remoteSessionKey ?? `desktop:claude:${contract.desktopSessionId}`,
           remoteSessionId: contract.cliSessionId,
-          runId: providerMessageId
-            ? `claude-design:${providerMessageId}`
-            : `claude-design:${turn.idempotencyKey}`,
+          runId,
           now: new Date().toISOString(),
         });
       }
@@ -284,9 +290,6 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
           },
           { configPath: ctx.config.configFilePath },
         );
-        if (obs.providerMessageId) {
-          recordDispatchIfNeeded(obs.providerMessageId);
-        }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         if (!claimed && ctx.requireLatestTurn(handoffId).dispatchState === "prepared") {
@@ -346,16 +349,16 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
 
     const deadline = Date.now() + waitBudgetMs;
     for (;;) {
+      // Process the last poll through the same state machine as every other
+      // observation, including a terminal reply arriving at the deadline.
+      const expired = !obs && Date.now() >= deadline;
       obs ??= await this.verifier.verify({
         target,
         request: req,
-        observerWaitExpired: false,
+        observerWaitExpired: expired,
         configPath: ctx.config.configFilePath,
       });
-
-      if (obs.providerMessageId) {
-        recordDispatchIfNeeded(obs.providerMessageId);
-      }
+      recordDispatchIfNeeded(obs);
 
       if (obs.state === "completed") {
         const profile = contract.profile ?? "design";
@@ -447,24 +450,18 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
         return ctx.inspectHandoff({ handoffId, expectedTurnId: turnId });
       }
 
-      if (Date.now() >= deadline) {
-        const finalObs = await this.verifier.verify({
-          target,
-          request: req,
-          observerWaitExpired: true,
-          configPath: ctx.config.configFilePath,
-        });
-        const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(finalObs.observed.diagnosis, finalObs.observed);
+      if (expired) {
+        const deliveryDiagnosis = projectClaudeDeliveryDiagnosis(obs.observed.diagnosis, obs.observed);
         const observedPayload: ObservedResult = {
           reachableRefVerified: false,
           reconciledPrState: "none",
-          verificationNotes: [finalObs.reason],
-          claudeDesign: finalObs.observed,
+          verificationNotes: [obs.reason],
+          claudeDesign: obs.observed,
           ...(deliveryDiagnosis ? { deliveryDiagnosis } : {}),
         };
         const directive = {
           action: "POLL_ATTACH" as const,
-          reason: finalObs.reason,
+          reason: obs.reason,
           remainingTurnBudget: null,
         };
         ctx.store.updateTurnObservation({
@@ -477,7 +474,7 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
         return ctx.inspectHandoff({ handoffId, expectedTurnId: turnId });
       }
 
-      await delay(Math.min(150, Math.max(10, deadline - Date.now())));
+      if (Date.now() < deadline) await delay(Math.min(150, Math.max(10, deadline - Date.now())));
       obs = undefined;
     }
   }
