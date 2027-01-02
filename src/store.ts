@@ -19,6 +19,12 @@ import type {
   TurnKind,
   TurnRecord,
 } from "./types.js";
+import { isObservationActive, type BackgroundRecord } from "./background-observation.js";
+
+interface ForegroundClaim {
+  binding: string;
+  ready: Extract<BackgroundRecord, {state:"observing"}>;
+}
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS handoff_sessions (
@@ -69,6 +75,14 @@ CREATE TABLE IF NOT EXISTS handoff_turns (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(handoff_id, turn_number)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS foreground_turns (
+  turn_id TEXT PRIMARY KEY REFERENCES handoff_turns(turn_id) ON DELETE CASCADE,
+  binding TEXT NOT NULL,
+  readiness TEXT NOT NULL,
+  dispatch_ms INTEGER NOT NULL,
+  result TEXT
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS publication_ledger (
@@ -636,13 +650,37 @@ export class BridgeStore {
       .run(remoteSessionId, now, handoffId);
   }
 
+  readForeground(turnId: string): (ForegroundClaim & {dispatchAt: number; result?: BackgroundRecord}) | undefined {
+    const row = this.db.prepare("SELECT * FROM foreground_turns WHERE turn_id=?").get(turnId);
+    if (!row) return undefined;
+    return {
+      binding: String(row.binding), ready: JSON.parse(String(row.readiness)),
+      dispatchAt: Number(row.dispatch_ms), result: row.result ? JSON.parse(String(row.result)) : undefined,
+    };
+  }
+
+  finishForeground(turnId: string, binding: string, result: BackgroundRecord): void {
+    this.db.prepare(`UPDATE foreground_turns SET result=? WHERE turn_id=? AND binding=? AND result IS NULL
+      AND EXISTS (SELECT 1 FROM handoff_turns WHERE turn_id=? AND dispatch_state IN ('aborted','failed','settled'))`)
+      .run(JSON.stringify(result), turnId, binding, turnId);
+  }
+
   // Claim before I/O: a crash after this point means acceptance is unknown, never safe to replay.
-  claimDispatch(handoffId: string, turnId: string): boolean {
+  claimDispatch(handoffId: string, turnId: string, foreground?: ForegroundClaim): boolean {
     return this.withTransaction(() => {
       const changed = this.db.prepare(
-        "UPDATE handoff_turns SET dispatch_state = 'uncertain' WHERE turn_id = ? AND dispatch_state = 'prepared'",
-      ).run(turnId).changes;
+        "UPDATE handoff_turns SET dispatch_state = 'uncertain' WHERE turn_id = ? AND handoff_id = ? AND dispatch_state = 'prepared'",
+      ).run(turnId,handoffId).changes;
       if (changed) {
+        if (foreground) {
+          // Time is checked inside the claim transaction, after any lock wait.
+          const now = Date.now();
+          if (!isObservationActive(foreground.ready, now)) {
+            throw new BridgeError("INVALID_CONTRACT_CONFLICT", "The foreground observation is outside its dispatch window.");
+          }
+          this.db.prepare("INSERT INTO foreground_turns(turn_id,binding,readiness,dispatch_ms) VALUES (?,?,?,?)")
+            .run(turnId, foreground.binding, JSON.stringify(foreground.ready), now);
+        }
         this.db.prepare("UPDATE handoff_sessions SET lifecycle_status = 'uncertain' WHERE handoff_id = ?")
           .run(handoffId);
       }
@@ -663,6 +701,7 @@ export class BridgeStore {
            AND raw_reply_text IS NULL AND browser_resend_claimed = 0`,
       ).run(turnId, handoffId).changes;
       if (changed) {
+        this.db.prepare("DELETE FROM foreground_turns WHERE turn_id=? AND result IS NULL").run(turnId);
         this.db.prepare("UPDATE handoff_sessions SET lifecycle_status = 'running' WHERE handoff_id = ? AND lifecycle_status = 'uncertain'")
           .run(handoffId);
       }

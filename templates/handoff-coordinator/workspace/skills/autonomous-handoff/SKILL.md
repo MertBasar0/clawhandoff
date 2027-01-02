@@ -16,6 +16,10 @@ The local assistant owns the user's task. It runs authorized local checks, inter
 3. `publisherOwner` defaults to `"remote_gated"` (or the bridge config's `defaultPublisherOwner`) when omitted, using a two-stage managed remote publication under the remote agent's identity. Include any contributor `Co-authored-by:` trailer instruction in Stage 1 before Stage 2 locks the exact commit SHA. Pass `"none"` when no publication is requested, or `"local"` only when the user or config explicitly selects local publication. Set `allowManagedPublishStage: false` on every initial request. Requested capabilities are instructions to Robo. For an enforced local-only publication boundary, use `"local"` and a remote worker without publication credentials. Changing publishers requires the user's authority.
 4. Call `bridge_handoff_start` with the target and envelope. Save the returned `handoffId` for all later calls. If the initial response is lost before you receive the ID, retry the same initial request with the same `requestId` and data directory. Reusing an ID reattaches to the existing handoff.
 
+## Check optional Windows foreground evidence
+
+For a desktop target configured with `observeForeground: true`, report `foregroundEvidence.state` separately from task delivery. Use attach for a pending turn and inspect for read-only history. Preserve a completed reply even if focus is unverified. Never retry a delivered turn to obtain better focus evidence. The user can keep working in unrelated windows.
+
 ## Act on the returned directive
 
 | `orchestratorDirective.action` | Local assistant's action |

@@ -277,7 +277,7 @@ export class ClaudeDesktopTransportAdapter implements TransportAdapter<ClaudeDes
           target,
           req,
           async () => {
-            if (!ctx.store.claimDispatch(handoffId, turnId)) {
+            if (!(target.observeForeground ? ctx.claimObservedDispatch?.() : ctx.store.claimDispatch(handoffId, turnId))) {
               throw new BridgeError("BUSY_ACTIVE_TURN", "Another coordinator owns this Claude design dispatch.");
             }
             claimed = true;

@@ -42,6 +42,8 @@ export interface DirectiveOverride {
 }
 
 export interface TransportHostContext {
+  /** Only available for the exact desktop turn whose observer has armed. */
+  claimObservedDispatch?: () => boolean;
   readonly config: BridgeConfig;
   readonly store: BridgeStore;
   readonly githubReconciler: GitHubReconciler;

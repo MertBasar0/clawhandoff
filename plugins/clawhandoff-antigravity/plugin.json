@@ -1,7 +1,7 @@
 {
   "name": "clawhandoff-antigravity",
   "displayName": "ClawHandoff Antigravity Desktop Bridge",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Companion Antigravity App sidecar bridge that delivers allowlisted ClawHandoff background tasks to existing idle desktop conversations via agentapi send-message without stealing window focus.",
   "author": {
     "name": "Mert Basar",

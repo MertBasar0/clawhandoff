@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { BackgroundObservation } from "../src/background-observation.js";
 import {
   BridgeError,
   BridgeService,
@@ -371,7 +372,12 @@ describe("Antigravity Desktop companion plugin & background handoff transport", 
     }
   });
 
-  it("enforces allowlists, pre-existing undelivered guards, multi-step tool turns, and multi-turn continue", async () => {
+  it("enforces allowlists, pre-existing undelivered guards, multi-step tool turns, and multi-turn continue",
+    () => exerciseMultiturn(false));
+  it("binds independent foreground evidence to each Antigravity turn, keeping delivery separate from focus",
+    () => exerciseMultiturn(true));
+
+  async function exerciseMultiturn(observeForeground: boolean) {
     const workerMod = (await import(SIDECAR_WORKER_URL)) as SidecarWorkerModule;
     const env = createFakeAntigravityEnv();
     let daemon: ReturnType<SidecarWorkerModule["startSidecarDaemon"]> | undefined;
@@ -487,6 +493,7 @@ describe("Antigravity Desktop companion plugin & background handoff transport", 
       const target: AntigravityDesktopTargetConfig = {
         transport: "antigravity-desktop",
         targetId: "agy-desktop",
+        ...(observeForeground ? { observeForeground: true } : {}),
         allowedConversationIds: [allowedIdleId, allowedWedgedId],
         antigravityDir: env.appDir,
         sidecarDataDir: env.sidecarDataDir,
@@ -497,7 +504,44 @@ describe("Antigravity Desktop companion plugin & background handoff transport", 
         dataDir: join(env.rootDir, "bridge-data"),
         targets: { "agy-desktop": target },
       };
-      service = new BridgeService(bridgeConfig);
+      // Only the observer is substituted. Each send still travels through the sidecar
+      // spool, fake agentapi, mailbox and the real transcript reader.
+      const active = new Map<string, { binding: string; runId: string; startedAt: number }>();
+      const closed: string[] = [];
+      const foregroundObserver: Pick<BackgroundObservation, "begin" | "finish"> = {
+        async begin(_root, id, binding, alreadyStarted) {
+          assert.equal(alreadyStarted, false);
+          assert.equal(active.has(id), false);
+          assert.match(id, /^[0-9a-f-]{36}$/);
+          assert.match(binding, /^[0-9a-f]{64}$/);
+          const runId = randomUUID();
+          const startedAt = Date.now() - 500;
+          active.set(id, { binding, runId, startedAt });
+          return { state: "observing", runId, startedAt, deadlineAt: startedAt + 180_000 };
+        },
+        async finish(_root, id, binding) {
+          const entry = active.get(id);
+          assert.ok(entry);
+          assert.equal(entry.binding, binding);
+          assert.equal(closed.includes(id), false);
+          closed.push(id);
+          const { startedAt, runId } = entry;
+          const terminalAt = Date.now();
+          // Turn 2 switches into a provider and back, with the same final window.
+          const changed = closed.length === 2;
+          return {
+            state: "completed", runId, startedAt, terminalAt, endedAt: terminalAt, elapsedMs: terminalAt - startedAt,
+            samples: 20, events: changed ? 2 : 0, classification: changed ? "ambiguous" : "unchanged",
+            providerTransitions: changed ? 1 : 0, diagnosticTransitions: 0,
+            otherTransitions: changed ? 1 : 0, ambiguousTransitions: 0, nativeFinalSha256: "a".repeat(64),
+            transitionTiming: {
+              entries: changed ? [{ offsetMs: 40, owner: "provider" }, { offsetMs: 140, owner: "unrelated" }] : [],
+              omitted: 0,
+            },
+          };
+        },
+      };
+      service = new BridgeService(bridgeConfig, { foregroundObserver });
 
       // 1. Preflight & sessions list hide non-allowlisted chat and flag wedged chat's pending undelivered message.
       const preflight = await service.preflight({ targetId: "agy-desktop" });
@@ -582,6 +626,7 @@ describe("Antigravity Desktop companion plugin & background handoff transport", 
 
       assert.equal(turn1.lifecycleStatus, "settled");
       assert.equal(turn1.orchestratorDirective.action, "CONTINUE_AUTONOMOUSLY");
+      assert.equal(turn1.foregroundEvidence?.state, observeForeground ? "verified" : undefined);
       assert.equal(turn1.observed.antigravityDesktop?.mailboxState, "read");
       assert.equal(turn1.observed.antigravityDesktop?.toolsUsedCount, 1);
       assert.equal(turn1.observed.antigravityDesktop?.model, "gemini-4-neon-high");
@@ -591,6 +636,13 @@ describe("Antigravity Desktop companion plugin & background handoff transport", 
       });
 
       // Idempotent retry with exact same requestId returns same handoffId without resending.
+      if (observeForeground) {
+        await service.close();
+        service = new BridgeService(bridgeConfig, { foregroundObserver });
+        assert.deepEqual(service.inspectHandoff({
+          handoffId: turn1.handoffId, expectedTurnId: turn1.turnId,
+        }).foregroundEvidence, turn1.foregroundEvidence);
+      }
       const replay = await service.startExistingHandoff({
         targetId: "agy-desktop",
         existingSession: { title: "Coordinator Main" },
@@ -599,6 +651,8 @@ describe("Antigravity Desktop companion plugin & background handoff transport", 
       });
       assert.equal(replay.handoffId, turn1.handoffId);
       assert.equal(replay.turnNumber, 1);
+      assert.deepEqual(replay.foregroundEvidence, turn1.foregroundEvidence);
+      assert.equal(closed.length, observeForeground ? 1 : 0);
 
       // Mutated contract with same requestId fails closed with INVALID_CONTRACT_CONFLICT.
       await assert.rejects(
@@ -626,12 +680,27 @@ describe("Antigravity Desktop companion plugin & background handoff transport", 
         startStepIndex: 5,
         endStepIndex: 8,
       });
+      assert.equal(turn2.foregroundEvidence?.state, observeForeground ? "unverified" : undefined);
+      assert.equal(active.size, observeForeground ? 2 : 0);
+      assert.deepEqual(closed, [...active.keys()]);
+      if (observeForeground) {
+        assert.equal(new Set([...active.values()].map(entry => entry.binding)).size, 2);
+        const result = turn2.foregroundEvidence!;
+        assert.equal(result.observation.state, "completed");
+        assert.equal(result.observation.providerTransitions, 1);
+        assert.equal(result.observation.otherTransitions, 1);
+        assert.equal(result.phaseSummary.state, "recorded");
+        assert.deepEqual(result.phaseSummary.counts?.startup, { provider: 1, unrelated: 1 });
+        assert.deepEqual(service.inspectHandoff({
+          handoffId: turn2.handoffId, expectedTurnId: turn2.turnId,
+        }).foregroundEvidence, result);
+      }
     } finally {
       daemon?.stop();
       await service?.close();
       env.cleanup();
     }
-  });
+  }
 
   it("detects post-send undelivered wake stall without resending, then settles cleanly on attach after wake", async () => {
     const workerMod = (await import(SIDECAR_WORKER_URL)) as SidecarWorkerModule;

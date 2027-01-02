@@ -189,7 +189,7 @@ export class AntigravityDesktopTransportAdapter
         new Date(issuedAtMs).toISOString(),
       );
 
-      if (!ctx.store.claimDispatch(handoffId, turnId)) {
+      if (!(target.observeForeground ? ctx.claimObservedDispatch?.() : ctx.store.claimDispatch(handoffId, turnId))) {
         return ctx.inspectHandoff({ handoffId, expectedTurnId: turnId });
       }
 

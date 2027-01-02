@@ -8,6 +8,8 @@ import { test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { BridgeService } from "../src/bridge-service.js";
+import type { BackgroundObservation } from "../src/background-observation.js";
+import { loadBridgeConfig } from "../src/config.js";
 import { PEER_PREFIX, PEER_SUFFIX } from "../src/claude-design-transcript.js";
 import type { BridgeConfig, HandoffResultEnvelopeV2 } from "../src/types.js";
 
@@ -385,6 +387,7 @@ test("Scenario 1 (MCP + Service): Two allowlisted chats, B selected, target A re
       assert.notEqual(startRes.isError, true);
       const started = JSON.parse((startRes.content as Array<{ text: string }>)[0]!.text) as HandoffResultEnvelopeV2;
       assert.equal(started.lifecycleStatus, "running");
+      assert.equal(started.foregroundEvidence, undefined);
 
       // Verify exact send counts: A = 1, B = 0!
       const fakeAfterSend = lab.readFakeState();
@@ -427,6 +430,115 @@ test("Scenario 1 (MCP + Service): Two allowlisted chats, B selected, target A re
       await client.close();
     }
   } finally {
+    lab.cleanup();
+  }
+});
+
+test("opt-in Claude observer follows the same pending turn through restart and preserves its terminal receipt", async () => {
+  const lab = createDesignLab();
+  let service: BridgeService | undefined;
+  try {
+    const target = lab.config.targets["claude-design"]!;
+    assert.ok(target.transport === "desktop");
+    target.observeForeground = true;
+    writeFileSync(lab.configFile, JSON.stringify({ dataDir: lab.dataDir, targets: lab.config.targets }));
+    const config = loadBridgeConfig(lab.configFile);
+    const request = {
+      targetId: target.targetId,
+      existingSession: { sessionId: lab.chatA.desktopSessionId },
+      designTask: { requestId: "req-observe-claude", brief: "Decide the first panel layout.", files: [] },
+      waitBudgetMs: 0,
+    };
+    const runId = randomUUID();
+    let startedAt = 0;
+    let key: string[] | undefined;
+    let starts = 0;
+    let stops = 0;
+    const foregroundObserver: Pick<BackgroundObservation, "begin" | "finish"> = {
+      async begin(root, id, binding, alreadyStarted) {
+        if (!alreadyStarted) {
+          starts++;
+          assert.equal(lab.readFakeState().sends.length, 0);
+          assert.match(id, /^[0-9a-f-]{36}$/);
+          assert.match(binding, /^[0-9a-f]{64}$/);
+          key = [root, id, binding];
+          startedAt = Date.now() - 500;
+        }
+        assert.deepEqual([root, id, binding], key);
+        return { state: "observing", runId, startedAt, deadlineAt: startedAt + 180_000 };
+      },
+      async finish(root, id, binding) {
+        stops++;
+        assert.deepEqual([root, id, binding], key);
+        const terminalAt = Date.now();
+        return {
+          state: "completed", runId, startedAt, terminalAt, endedAt: terminalAt, elapsedMs: terminalAt - startedAt,
+          samples: 20, events: 1, classification: "other", providerTransitions: 0, diagnosticTransitions: 0,
+          otherTransitions: 1, ambiguousTransitions: 0, nativeFinalSha256: "c".repeat(64),
+          transitionTiming: { entries: [{ offsetMs: 12, owner: "unrelated" }], omitted: 0 },
+        };
+      },
+    };
+
+    service = new BridgeService(config, { foregroundObserver });
+    const pending = await service.startExistingHandoff(request);
+    assert.equal(pending.lifecycleStatus, "running");
+    assert.equal(pending.foregroundEvidence?.state, "pending");
+    assert.equal(stops, 0);
+    const sent = lab.readFakeState().sends[0]!;
+    assert.equal(sent.recipientCliSessionId, lab.chatA.cliSessionId);
+    await service.close();
+    service = undefined;
+
+    const peer = lab.appendPeerTurnStart(lab.chatA, sent.msgId, sent.body);
+    lab.appendAssistantClose(lab.chatA, peer.inputUuid, peer.turnId,
+      "Tasarım kararı: Durum rozetini üst çubuktan sol kenar çubuğuna taşıyoruz.");
+    const ids = { handoffId: pending.handoffId, expectedTurnId: pending.turnId };
+    service = new BridgeService(config, { foregroundObserver });
+    const result = await service.attachHandoff({ ...ids, waitBudgetMs: 0 });
+    assert.equal(result.dispatchState, "settled");
+    assert.equal(result.orchestratorDirective.action, "COMPLETE");
+    assert.equal(result.observed.claudeDesign?.milestones.turnClosed.providerTurnId, peer.turnId);
+    assert.equal(result.foregroundEvidence?.state, "verified");
+    assert.equal(result.foregroundEvidence.phaseSummary.state, "recorded");
+    assert.equal(result.foregroundEvidence.phaseSummary.counts?.startup?.unrelated, 1);
+    await service.close();
+    service = undefined;
+
+    // Both calls must use the persisted result, even when observation is no longer available.
+    service = new BridgeService(config, { foregroundObserver: {
+      async begin() { return assert.fail("a terminal turn reopened observation"); },
+      async finish() { return assert.fail("a terminal turn stopped observation twice"); },
+    } });
+    assert.deepEqual(service.inspectHandoff(ids).foregroundEvidence, result.foregroundEvidence);
+    assert.deepEqual((await service.startExistingHandoff(request)).foregroundEvidence, result.foregroundEvidence);
+    assert.deepEqual([starts, stops, lab.readFakeState().sends.length], [1, 1, 1]);
+  } finally {
+    await service?.close();
+    lab.cleanup();
+  }
+});
+
+test("Claude opt-in refuses missing foreground readiness before sending", async () => {
+  const lab = createDesignLab();
+  let service: BridgeService | undefined;
+  try {
+    const target = lab.config.targets["claude-design"]!;
+    assert.ok(target.transport === "desktop");
+    target.observeForeground = true;
+    service = new BridgeService(lab.config, { foregroundObserver: {
+      async begin() { return { state: "unknown", reason: "missing_predispatch_readiness" }; },
+      async finish() { return assert.fail("no observer was armed"); },
+    } });
+    await assert.rejects(service.startExistingHandoff({
+      targetId: target.targetId,
+      existingSession: { sessionId: lab.chatA.desktopSessionId },
+      designTask: { requestId: "req-no-foreground", brief: "Do not send without readiness.", files: [] },
+      waitBudgetMs: 0,
+    }), /foreground/i);
+    assert.equal(lab.readFakeState().sends.length, 0);
+  } finally {
+    await service?.close();
     lab.cleanup();
   }
 });

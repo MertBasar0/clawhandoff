@@ -57,6 +57,7 @@ import {
 } from "./prompt-compiler.js";
 import { validateReceiverRoots } from "./receiver-sandbox.js";
 import { StartExistingHandoffInputSchema, validateAndNormalizeEnvelope } from "./schema.js";
+import { TurnForeground, type ForegroundObserver } from "./turn-foreground.js";
 import { BridgeStore } from "./store.js";
 import {
   contractFingerprint,
@@ -164,6 +165,7 @@ export class BridgeService {
   private readonly githubReconciler: GitHubReconciler;
   private readonly gitArtifactVerifier: GitArtifactVerifier;
   private readonly transports: Map<TargetTransport, TransportAdapter<BridgeTargetConfig>>;
+  private readonly foreground: TurnForeground;
   private readonly transportHost: TransportHostContext;
   private readonly inFlightMutations = new Set<string>();
   private readonly inFlightStarts = new Map<string, InFlightDesignStart>();
@@ -174,11 +176,12 @@ export class BridgeService {
 
   constructor(
     config: BridgeConfig,
-    options?: { transports?: Map<TargetTransport, TransportAdapter<BridgeTargetConfig>> },
+    options?: { foregroundObserver?: ForegroundObserver; transports?: Map<TargetTransport, TransportAdapter<BridgeTargetConfig>> },
   ) {
     this.config = config;
     const dbPath = join(config.dataDir, "bridge-state.sqlite");
     this.store = new BridgeStore(dbPath);
+    this.foreground = new TurnForeground(this.store, config.dataDir, options?.foregroundObserver);
     this.gitVerifier = new GitVerifier(config.dataDir, config.git);
     this.githubReconciler = new GitHubReconciler(config.ghCliPath);
     this.gitArtifactVerifier = new GitArtifactVerifier({
@@ -1490,6 +1493,8 @@ export class BridgeService {
       const session = this.requireSession(params.handoffId);
       const turn = this.requireLatestTurn(params.handoffId, params.expectedTurnId);
       const result = this.buildEnvelopeFromRecords(session, turn);
+      const evidence = this.foreground.read(session, turn);
+      if (evidence) result.foregroundEvidence = evidence;
       if (session.mode !== "produce_artifact") return result;
       const artifactTurnId = turn.kind === "commit_artifact"
         ? parseArtifactCommitRecord(turn.createParamsJson)?.artifactTurnId
@@ -1833,7 +1838,7 @@ export class BridgeService {
       throw new BridgeError("INVALID_CONTRACT_CONFLICT", "The selected verification belongs to an earlier turn.");
     }
     if (!hasPendingReply(turn)) {
-      if (turn.dispatchState === "settled" && turn.rawReplyText) return this.buildEnvelopeFromRecords(session, turn);
+      if (turn.dispatchState === "settled" && turn.rawReplyText) return this.reportForeground(this.buildEnvelopeFromRecords(session, turn));
       throw new BridgeError("INVALID_INPUT", "This turn has no reply awaiting verification.");
     }
     if (this.inFlightMutations.has(params.handoffId)) {
@@ -1841,10 +1846,18 @@ export class BridgeService {
     }
     this.inFlightMutations.add(params.handoffId);
     try {
-      return await this.verifyCheckpoint(session, turn);
+      return await this.reportForeground(await this.verifyCheckpoint(session, turn));
     } finally {
       this.inFlightMutations.delete(params.handoffId);
     }
+  }
+
+  private async reportForeground(result: HandoffResultEnvelopeV2, started = false): Promise<HandoffResultEnvelopeV2> {
+    const session = this.requireSession(result.handoffId);
+    const kind = this.sessionTransport(session);
+    if (kind !== "desktop" && kind !== "antigravity-desktop") return result;
+    const turn = this.requireLatestTurn(result.handoffId, result.turnId);
+    return this.foreground.report(session, turn, result, started);
   }
 
   async attachHandoff(params: {
@@ -1855,7 +1868,7 @@ export class BridgeService {
     const session = this.requireSession(params.handoffId);
     const latestTurn = this.requireLatestTurn(params.handoffId, params.expectedTurnId);
 
-    if (latestTurn.dispatchState === "aborted") return this.buildEnvelopeFromRecords(session, latestTurn);
+    if (latestTurn.dispatchState === "aborted") return this.reportForeground(this.buildEnvelopeFromRecords(session, latestTurn));
     if (
       (latestTurn.dispatchState === "settled" ||
         latestTurn.dispatchState === "failed") &&
@@ -1866,7 +1879,7 @@ export class BridgeService {
         const committed = parseArtifactCommitRecord(latestTurn.createParamsJson);
         if (committed && "tempPath" in committed) removeStagedFile(committed);
       }
-      return this.buildEnvelopeFromRecords(session, latestTurn);
+      return this.reportForeground(this.buildEnvelopeFromRecords(session, latestTurn));
     }
 
     if (this.inFlightMutations.has(params.handoffId)) {
@@ -1880,16 +1893,16 @@ export class BridgeService {
 
     this.inFlightMutations.add(params.handoffId);
     try {
-      if (hasPendingReply(latestTurn)) return await this.verifyCheckpoint(session, latestTurn);
+      if (hasPendingReply(latestTurn)) return await this.reportForeground(await this.verifyCheckpoint(session, latestTurn));
       const target = this.targetForSession(session);
       const waitBudgetMs = params.waitBudgetMs ?? this.config.defaultWaitBudgetMs ?? 30_000;
-      return await this.adapterForTarget(target).attachTurn(
-        session,
-        latestTurn,
-        target,
-        waitBudgetMs,
-        this.transportHost,
-      );
+      const arm = (target.transport === "desktop" || target.transport === "antigravity-desktop")
+        && target.observeForeground === true && latestTurn.dispatchState === "prepared";
+      const host = arm
+        ? { ...this.transportHost, claimObservedDispatch: await this.foreground.prepare(session, latestTurn) }
+        : this.transportHost;
+      const result = await this.adapterForTarget(target).attachTurn(session, latestTurn, target, waitBudgetMs, host);
+      return await this.reportForeground(result, arm);
     } finally {
       this.inFlightMutations.delete(params.handoffId);
     }
@@ -2207,7 +2220,7 @@ export class BridgeService {
     const session = this.requireSession(params.handoffId);
     const turn = this.requireLatestTurn(params.handoffId, params.expectedTurnId);
     if (turn.dispatchState === "aborted" || turn.dispatchState === "settled" || turn.dispatchState === "failed") {
-      return this.buildEnvelopeFromRecords(session, turn);
+      return this.reportForeground(this.buildEnvelopeFromRecords(session, turn));
     }
     this.requireRecoveredCommit(turn);
     const recordedTransport = this.sessionTransport(session);
@@ -2223,16 +2236,16 @@ export class BridgeService {
         new Date().toISOString(), turn.dispatchState, Boolean(params.localOnly && hasPendingReply(turn)))) {
         throw new BridgeError("BUSY_ACTIVE_TURN", "The turn changed while closing the handoff. Attach to check its current state.");
       }
-      return this.buildEnvelopeFromRecords(this.requireSession(session.handoffId), this.requireLatestTurn(session.handoffId));
+      return this.reportForeground(this.buildEnvelopeFromRecords(this.requireSession(session.handoffId), this.requireLatestTurn(session.handoffId)));
     }
     const target = this.targetForSession(session);
-    return await this.adapterForTarget(target).abortTurn(
+    return this.reportForeground(await this.adapterForTarget(target).abortTurn(
       session,
       turn,
       target,
       { reason: params.reason },
       this.transportHost,
-    );
+    ));
   }
 
   /**
