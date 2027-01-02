@@ -272,6 +272,8 @@ export interface ClaudeCliTargetConfig {
 
 export interface AntigravityDesktopTargetConfig {
   transport: "antigravity-desktop";
+  /** Require a passive Windows foreground observer before dispatch. */
+  observeForeground?: boolean;
   targetId: string;
   /** Explicit allowlist of Antigravity Desktop conversation UUIDs. */
   allowedConversationIds: string[];
@@ -509,6 +511,7 @@ export interface OrchestratorDirective {
 }
 
 export interface HandoffResultEnvelopeV2 {
+  foregroundEvidence?: import("./turn-foreground.js").ForegroundEvidence;
   schemaVersion: "0.2";
   handoffId: string;
   targetId: string;

@@ -13,6 +13,10 @@ export {
   type ArtifactExtraction,
   type ArtifactMode,
 } from "./artifact.js";
+export { BackgroundObservation, isObservationActive, observerRequestId,
+  type BackgroundRecord, type ForegroundOwner, type TransitionTiming } from "./background-observation.js";
+export { summarizeStages, summarizeTurnStages, preservesFocus, type CoordinationClock, type TurnClock } from "./foreground-stages.js";
+export type { ForegroundEvidence, ForegroundObserver } from "./turn-foreground.js";
 export { BridgeService } from "./bridge-service.js";
 export { CodexAppServerClient } from "./codex-client.js";
 export { loadBridgeConfig, normalizeA2ABaseUrl } from "./config.js";

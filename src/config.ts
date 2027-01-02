@@ -218,6 +218,7 @@ const AcpxTargetSchema = z
 const ClaudeDesktopTargetSchema = z
   .object({
     transport: z.literal("desktop"),
+    observeForeground: z.boolean().optional(),
     provider: z.literal("claude"),
     targetId: z.string().min(1),
     allowedSessionIds: z.array(z.string().min(1).max(200)).min(1).max(128),
@@ -259,6 +260,7 @@ const ClaudeCliTargetSchema = z
 const AntigravityDesktopTargetSchema = z
   .object({
     transport: z.literal("antigravity-desktop"),
+    observeForeground: z.boolean().optional(),
     targetId: z.string().min(1),
     allowedConversationIds: z
       .array(

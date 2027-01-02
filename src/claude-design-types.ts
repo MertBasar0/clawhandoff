@@ -29,6 +29,8 @@ export type DesignFileAccessKind =
 
 export interface ClaudeDesktopTargetConfig {
   transport: "desktop";
+  /** Require a passive Windows foreground observer before dispatch. */
+  observeForeground?: boolean;
   provider: "claude";
   targetId: string;
   /** Explicit allowlist of Claude Desktop session IDs (`local_<uuid>`) or CLI UUIDs. */
