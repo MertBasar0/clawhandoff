@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -8,6 +9,7 @@ import {
   normalizeDesignFiles,
   normalizeDesignPath,
   sameCanonicalPath,
+  stableReadFile,
 } from "../src/claude-design-paths.js";
 import {
   buildClaudeDesignEnvelope,
@@ -1163,4 +1165,104 @@ test("Design Canvas (Yapılar -> Tasarım): prompt bootstrap, pending MCP approv
   assert.equal(closedObs.designStarted.observed, true);
   assert.equal(closedObs.designStarted.basis, "canvas_output");
   assert.equal(closedObs.designStarted.artifactUrl, "https://claude.ai/artifact/92XuBonMCrr6vzh5ndxTtc");
+});
+
+test("Desktop peer turn survives a bound auto-compaction, companion note and prompt snapshot", () => {
+  const { input, turn, readCall, readResult, answer, end, stop, meta } = legacyFixture();
+  const peer = { ...input, turnOrigin: "peer", promptId: turn, turnPosition: { promptIndex: 2, turnIndex: 7 } };
+  const thinking = {
+    type: "assistant", uuid: randomUUID(), parentUuid: readResult.uuid, sessionId: cliSessionId,
+    apiBlockIndex: 0, requestId: "req_note",
+    message: { id: "msg_note", stop_reason: "end_turn", content: [{ type: "thinking" }] },
+  };
+  const note = {
+    type: "user", uuid: randomUUID(), sessionId: cliSessionId, parentUuid: thinking.uuid,
+    isMeta: true, ownNote: true, turnCompanion: true, promptId: turn, message: { content: "continue" },
+  };
+  const anchor = randomUUID();
+  const segment = { headUuid: readCall.uuid, tailUuid: note.uuid, anchorUuid: anchor };
+  const boundary = {
+    type: "system", subtype: "compact_boundary", uuid: randomUUID(), sessionId: cliSessionId,
+    parentUuid: null, compactMetadata: { trigger: "auto", preservedSegment: segment },
+  };
+  const attachment = {
+    type: "attachment", uuid: randomUUID(), sessionId: cliSessionId,
+    parentUuid: boundary.uuid, attachment: { type: "session_context" },
+  };
+  const summary = {
+    type: "user", uuid: anchor, sessionId: cliSessionId, parentUuid: attachment.uuid,
+    turnOrigin: "peer", promptId: turn, turnPromptId: turn, turnPosition: peer.turnPosition,
+    isVisibleInTranscriptOnly: true, isCompactSummary: true, message: { role: "user", content: "summary" },
+  };
+  const snapshot = { ...attachment, uuid: randomUUID(), parentUuid: end.uuid, attachment: { type: "prompt_snapshot" } };
+  const rows = [peer, readCall, readResult, thinking, note, boundary, attachment, summary,
+    { ...answer, parentUuid: anchor }, end, snapshot, { ...stop, parentUuid: snapshot.uuid }];
+  const analyze = (lines: unknown[], metadataAfter = meta) => analyzeClaudeDesignTurn({
+    lines, cliSessionId, desktopSessionId, expectedEnvelope: envelopeContent, expectedMessageId: messageId,
+    workspaceRoot: "E:/work", trackedFiles: [], completedTurnsBefore: 7, metadataAfter,
+  });
+  const result = analyze(rows);
+  assert.equal(result.turnClosed, true);
+  assert.equal(result.answer, "Delivery ready");
+  assert.equal(result.stopHookRowUuid, stop.uuid);
+  assert.equal(result.turnId, turn);
+  assert.equal(analyze(rows, { ...meta, completedTurns: 7 }).turnClosed, false);
+  for (const [row, patch] of [
+    [summary, { promptId: randomUUID() }],
+    [summary, { turnPromptId: randomUUID() }],
+    [summary, { turnPosition: { promptIndex: 2, turnIndex: 8 } }],
+    [summary, { isCompactSummary: false }],
+    [summary, { origin: { kind: "peer" } }],
+    [attachment, { parentUuid: randomUUID() }],
+    [boundary, { compactMetadata: { trigger: "auto", preservedSegment: { ...segment, tailUuid: randomUUID() } } }],
+    [boundary, { compactMetadata: { trigger: "auto", preservedSegment: { ...segment, headUuid: randomUUID() } } }],
+    [note, { turnCompanion: false }],
+    [thinking, { message: { ...thinking.message, content: [{ type: "text", text: "different answer" }] } }],
+    [snapshot, { attachment: { type: "unknown" } }],
+    [snapshot, { parentUuid: readCall.uuid }],
+    [stop, { hookErrors: ["failed"] }],
+  ] as const) {
+    assert.equal(analyze(rows.map(r => r.uuid === row.uuid ? { ...r, ...patch } : r)).turnClosed, false, JSON.stringify(patch));
+  }
+  const otherUser = { ...summary, uuid: randomUUID(), isCompactSummary: false, promptId: randomUUID() };
+  assert.equal(analyze([...rows.slice(0, 5), otherUser, ...rows.slice(5)]).turnClosed, false);
+});
+
+test("Desktop transcript growth retries only append-only snapshots and stays bounded", t => {
+  const dir = mkdtempSync(join(tmpdir(), "clawhandoff-append-"));
+  const path = join(dir, "receiver.jsonl");
+  const read = fs.readSync;
+  let reads = 0;
+  let change: () => void;
+  // Append after the bytes have been read, before the final fstat. No timers.
+  const mockRead = t.mock.method(fs, "readSync", (...args: Parameters<typeof read>) => {
+    const count = read(...args);
+    reads++;
+    change();
+    return count;
+  });
+  try {
+    syncBuiltinESMExports();
+    const snapshot = () => stableReadFile(path, 128, "receiver-transcript").bytes.toString();
+    writeFileSync(path, "first\n");
+    change = () => { if (reads === 1) appendFileSync(path, "second\n"); };
+    assert.equal(snapshot(), "first\nsecond\n");
+    assert.equal(reads, 2);
+
+    reads = 0;
+    change = () => appendFileSync(path, "next\n");
+    assert.throws(snapshot, /changed during read/);
+    assert.equal(reads, 3);
+    assert.throws(() => stableReadFile(path), /changed during read/, "strict reads never retry");
+    assert.equal(reads, 4);
+
+    change = () => writeFileSync(path, "different prefix and a new line\n");
+    assert.throws(snapshot, /changed during read/);
+    change = () => appendFileSync(path, "x".repeat(128));
+    assert.throws(snapshot, /oversized/);
+  } finally {
+    mockRead.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

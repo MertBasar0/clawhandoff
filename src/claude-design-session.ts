@@ -1560,7 +1560,7 @@ export async function observeClaudeDesignTask(
   let incompleteTranscriptRow = false;
   if (existsSync(req.transcriptFile)) {
     try {
-      const transcript = stableReadFile(req.transcriptFile, 128 * 1024 * 1024);
+      const transcript = stableReadFile(req.transcriptFile, 128 * 1024 * 1024, "receiver-transcript");
       if (
         transcript.bytes.length < claim.baseline.size ||
         sha(transcript.bytes.subarray(0, claim.baseline.size)) !== claim.baseline.digest
